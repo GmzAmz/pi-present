@@ -18,11 +18,11 @@
  */
 
 import { convertToPng, getLanguageFromPath, getMarkdownTheme, parseFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Box, type Component, getCapabilities, Image, Markdown, Text, VStack } from "@earendil-works/pi-tui";
+import { Box, type Component, getCapabilities, Image, Markdown, Spacer, Text, VStack } from "@earendil-works/pi-tui";
 import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 
@@ -34,6 +34,7 @@ const CITATION_CACHE_LIMIT = 8;
 const IMAGE_CACHE_LIMIT = 8;
 const THEME_BG_TOKEN = "customMessageBg";
 const THEME_FG_TOKEN = "toolOutput";
+const THEME_HEADING_TOKEN = "mdHeading";
 const HTTP_RE = /^https?:\/\//i;
 
 /** Magic-byte signatures, checked in order; no dependencies, extension never trusted. */
@@ -83,6 +84,7 @@ type CitationSegment = { kind: "markdown"; text: string } | { kind: "image"; bas
 interface RenderTheme {
 	fg(color: string, text: string): string;
 	bg(color: string, text: string): string;
+	bold(text: string): string;
 }
 
 function sniffMime(buf: Buffer): string | undefined {
@@ -97,6 +99,23 @@ function osc8(uri: string, label: string): string {
 function uriFor(ref: string | undefined): string {
 	if (!ref) return "";
 	return HTTP_RE.test(ref) ? ref : pathToFileURL(isAbsolute(ref) ? ref : resolve(ref)).href;
+}
+
+/** Short display name: a file's basename, or a URL's last path segment (else its host). */
+function displayName(ref: string): string {
+	if (!HTTP_RE.test(ref)) return basename(ref) || ref;
+	try {
+		const url = new URL(ref);
+		const segment = url.pathname.split("/").filter(Boolean).pop();
+		return segment ? decodeURIComponent(segment) : url.host;
+	} catch {
+		return ref;
+	}
+}
+
+/** Filename heading, OSC 8-linked to the file so supporting terminals can open it. */
+function headingComponent(ref: string, theme: RenderTheme): Component {
+	return new Text(theme.bold(theme.fg(THEME_HEADING_TOKEN, osc8(uriFor(ref), displayName(ref)))), 0, 0);
 }
 
 function errText(error: unknown): string {
@@ -264,7 +283,7 @@ const CONTENT_BUILDERS: Record<
 	PresentEntryData["kind"],
 	(data: PresentEntryData, theme: RenderTheme) => Component | undefined
 > = {
-	fallback: (data) => new Text(data.title || data.label, 0, 0),
+	fallback: (data) => new Text(osc8(uriFor(data.label), data.title || data.label), 0, 0),
 
 	image: (data, theme) => {
 		if (!data.base64 || !data.mime) return undefined;
@@ -362,6 +381,11 @@ export default function present(pi: ExtensionAPI) {
 		// NOTE: iterm2 inline images carry a cursor-up prefix; a padded Box
 		// would shift them by the pad width. Unverified on iterm2.
 		const box = new Box(1, 1, (text) => theme.bg(THEME_BG_TOKEN, text));
+		// The fallback alt text is already the link; everything else gets a heading.
+		if (data.kind !== "fallback") {
+			box.addChild(headingComponent(data.label, theme));
+			box.addChild(new Spacer(1));
+		}
 		box.addChild(content);
 		return box;
 	});

@@ -6,6 +6,9 @@
   frontmatter as a Key | Value table above the body. Lists of scalars are
   joined with commas, nested values shown as inline JSON. Frontmatter that
   isn't a valid YAML mapping is left as-is.
+- Presented content gets a bold filename heading (a URL's last path segment,
+  or its host), OSC 8-linked to the file or URL so terminals with hyperlink
+  support can open it with a click. Fallback alt text is linked the same way.
 
 ## 0.3.0 - 2026-12-06
 
