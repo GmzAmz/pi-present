@@ -43,6 +43,10 @@ inline, and note embeds (`![[Note#Heading]]`) show the embedded note or
 section as a nested quote. This needs the `obsidian` command on `PATH` and the
 Obsidian app running; otherwise wikilinks stay as written.
 
+Presenting an Obsidian `.base` file shows each of its views as a table of
+query results (through the same CLI), with notes linked; without the CLI it
+shows the base's YAML.
+
 When rendering isn't possible — a terminal without graphics support, a
 failed pull, text larger than 200 KB — the tool falls back to a clickable
 `file://` / `https://` URI (OSC 8 hyperlink) you can open yourself.

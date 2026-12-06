@@ -25,7 +25,14 @@
   note, section or block is read in the same CLI call and shown as a nested
   quote titled with a link to it, up to 3 levels of embeds inside embeds.
   Other embeds (bases, canvases) render as links. Frontmatter values are
-  linked too. Code is left alone. Without
+  linked too.
+- Obsidian bases: presenting a `.base` file in a vault queries each of its
+  views through the Obsidian CLI (`base:query`) and shows one table per
+  view, titled with the view name and result count. The file-name column
+  links to each note, and `[[links]]` in property values are resolved and
+  linked. Too narrow for a view's columns, its rows show one per line with
+  their non-empty values. Without the CLI, or outside a vault, the base's
+  YAML is shown, highlighted. Code is left alone. Without
   the CLI, or outside a vault, wikilinks stay as written.
 
 ## 0.3.0 - 2026-12-06
