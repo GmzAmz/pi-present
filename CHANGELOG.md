@@ -42,6 +42,12 @@
   ` ```base ` blocks show their views as tables, both evaluated with the
   note as `this`, also inside callouts and embedded notes. A failed query
   shows its error.
+- Dataview inline fields: `[key:: value]` shows as the key and the value side
+  by side on two shades of the message background, `(key:: value)` as the
+  value alone, like Dataview's reading view. Date values are formatted as
+  Dataview shows them: the vault's `defaultDateFormat` or
+  `defaultDateTimeFormat`, in local time. Only when Dataview is on and set to
+  prettify inline fields.
 - Obsidian callouts (`> [!type] Title`) in presented markdown render as
   boxes: `╭─ <icon> <title> ───╮` over the body, closed below, the border
   colored by callout type (success, warning, error, accent, muted) with a

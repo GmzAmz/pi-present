@@ -50,6 +50,8 @@ itself. With that extension installed and the vault open in Obsidian:
   the note as `this`.
 - Presenting a `.base` file shows each of its views as a table, with notes
   linked.
+- Dataview inline fields (`[key:: value]`, `(key:: value)`) show as in reading
+  view, dates in the vault's Dataview date formats.
 
 Without it, or outside a vault, wikilinks and query blocks stay as written and
 a `.base` file shows its YAML.

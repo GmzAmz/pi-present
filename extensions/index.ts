@@ -139,6 +139,10 @@ interface WikiContext {
 	embeds?: Record<string, { path: string; text?: string; views?: BaseView[]; error?: string }>;
 	/** Results of the ```dataview / ```base blocks in the note and its embeds. */
 	blocks?: QueryBlockResult[];
+	/** Dataview is on and shows [key:: value] fields prettified. */
+	inlineFields?: boolean;
+	/** Inline field date values as written → as Dataview shows them (the vault's date formats). */
+	fieldDates?: Record<string, string>;
 }
 
 interface PresentContext {
@@ -394,6 +398,53 @@ function linkifyWikilinks(text: string, wiki: WikiContext | undefined, escapeTex
 	return out + escapeText(text.slice(last));
 }
 
+/** Code, or a Dataview inline field [key:: value] / (key:: value) (group 1|3: key, 2|4: value). */
+const CODE_OR_FIELD_RE =
+	/```[\s\S]*?(?:```|$)|`[^`\n]+`|\[([^[\]():\n]+?)::[ \t]*((?:[^[\]\n]|\[\[[^\]\n]*\]\])*?)\]|\(([^()[\]:\n]+?)::[ \t]*([^()\n]*?)\)/g;
+
+/**
+ * Dataview inline fields the way its reading view shows them: `[key:: value]`
+ * as the key and the value side by side on two background shades, `(key::
+ * value)` as just the value, dates in the vault's Dataview date formats. Only
+ * when Dataview is on and prettifies fields; code is left alone.
+ */
+function prettifyInlineFields(text: string, wiki: WikiContext | undefined, theme: RenderTheme): string {
+	if (!wiki?.inlineFields) return text;
+	return text.replace(CODE_OR_FIELD_RE, (match: string, bracketKey?: string, bracketValue?: string, parenKey?: string, parenValue?: string) => {
+		const key = bracketKey ?? parenKey;
+		if (key === undefined) return match;
+		const raw = (bracketValue ?? parenValue ?? "").trim();
+		const date = wiki.fieldDates?.[raw];
+		const value = fieldPill(date === undefined ? raw : tableCell(date), FIELD_VALUE_SHADE, theme);
+		return bracketKey === undefined ? value : fieldPill(tableCell(key.trim()), FIELD_KEY_SHADE, theme) + value;
+	});
+}
+
+/**
+ * How far an inline field's key and value backgrounds move from the present
+ * box's background (toward white on dark themes, black on light ones). Like
+ * Obsidian: both a shade off the page, the value further than the key.
+ */
+const FIELD_KEY_SHADE = 0.06;
+const FIELD_VALUE_SHADE = 0.14;
+
+/**
+ * Text padded on a shade of the present box's background. The box background
+ * is set again after it, since the shade replaces it for the rest of the line.
+ * Themes whose background isn't 24-bit color get pi's selection background.
+ */
+function fieldPill(text: string, shade: number, theme: RenderTheme): string {
+	const boxBg = theme.bg(THEME_BG_TOKEN, "").replace(/\x1b\[49m$/, "");
+	const rgb = /\x1b\[48;2;(\d+);(\d+);(\d+)m/.exec(boxBg)?.slice(1).map(Number);
+	let bg: string;
+	if (rgb) {
+		const dark = 0.299 * rgb[0]! + 0.587 * rgb[1]! + 0.114 * rgb[2]! < 128;
+		const shaded = rgb.map((c) => Math.round(c + ((dark ? 255 : 0) - c) * shade));
+		bg = `\x1b[48;2;${shaded.join(";")}m`;
+	} else bg = theme.bg("selectedBg", "").replace(/\x1b\[49m$/, "");
+	return `${bg} ${text} ${boxBg}`;
+}
+
 /**
  * Replace each resolved ![[note]] embed (outside code) with the note's content
  * as a nested blockquote titled by a [[link]] to it, the way Obsidian shows an
@@ -619,7 +670,7 @@ function composeMarkdown(text: string, baseDir: string | undefined, wiki: WikiCo
 			components.push(
 				segment.kind === "image"
 					? imageComponent({ base64: segment.base64, mime: segment.mime, filename: segment.filename }, theme)
-					: new Markdown(linkifyWikilinks(segment.text.replace(/^(?:[ \t]*\r?\n)+/, ""), wiki), 0, 0, mdTheme)
+					: new Markdown(linkifyWikilinks(prettifyInlineFields(segment.text.replace(/^(?:[ \t]*\r?\n)+/, ""), wiki, theme), wiki), 0, 0, mdTheme)
 			);
 		}
 	}
@@ -887,6 +938,8 @@ interface RenderContext {
 	links: Record<string, string | null>;
 	embeds: NonNullable<WikiContext["embeds"]>;
 	blocks: QueryBlockResult[];
+	inlineFields?: boolean;
+	fieldDates?: Record<string, string>;
 	base?: { views?: BaseView[]; error?: string };
 }
 
@@ -922,7 +975,7 @@ async function obsidianData(pi: ExtensionAPI, file: string, text: string): Promi
 	if (isBase) return { base: { vault: ctx.vault, ...ctx.base } };
 	// The vault root is the file's directory, one level up per folder in its vault path.
 	const root = resolve(dirname(file), ...ctx.path.split("/").slice(1).map(() => ".."));
-	return { wiki: { vault: ctx.vault, root, self: ctx.path, links: ctx.links, embeds: ctx.embeds, blocks: ctx.blocks } };
+	return { wiki: { vault: ctx.vault, root, self: ctx.path, links: ctx.links, embeds: ctx.embeds, blocks: ctx.blocks, inlineFields: ctx.inlineFields, fieldDates: ctx.fieldDates } };
 }
 
 async function presentText(toolCtx: PresentContext, buf: Buffer) {
