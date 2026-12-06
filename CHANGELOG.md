@@ -16,6 +16,13 @@
   the raw text is shown instead of a table that breaks words mid-cell.
 - Frontmatter and CSV cells are escaped so values show literally instead of
   turning into emphasis, links or math.
+- Obsidian wikilinks in presented markdown: when the file is in a vault the
+  Obsidian CLI knows, `[[links]]` are resolved with Obsidian's own resolver
+  (one CLI call per present) and rendered as clickable `obsidian://` links,
+  labelled by alias or as "Note > Heading". Unresolved links show as plain
+  text, image embeds (`![[pic.png]]`) render as images, other embeds as
+  links, and frontmatter values are linked too. Code is left alone. Without
+  the CLI, or outside a vault, wikilinks stay as written.
 
 ## 0.3.0 - 2026-12-06
 

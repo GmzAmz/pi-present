@@ -19,11 +19,13 @@
 
 import { convertToPng, getLanguageFromPath, getMarkdownTheme, parseFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, getCapabilities, Image, Markdown, Spacer, Text, VStack, visibleWidth } from "@earendil-works/pi-tui";
+import { execFile } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { Type } from "typebox";
 
 const ENTRY_TYPE = "present";
@@ -38,6 +40,8 @@ const THEME_BG_TOKEN = "customMessageBg";
 const THEME_FG_TOKEN = "toolOutput";
 const THEME_HEADING_TOKEN = "mdHeading";
 const HTTP_RE = /^https?:\/\//i;
+const OBSIDIAN_CLI_TIMEOUT_MS = 5_000;
+const execFileAsync = promisify(execFile);
 
 /** Magic-byte signatures, checked in order; no dependencies, extension never trusted. */
 const SNIFFERS: Array<{ mime: string; test: (buf: Buffer) => boolean }> = [
@@ -71,6 +75,19 @@ interface PresentEntryData {
 	text?: string;
 	/** Directory of the presented file, for resolving relative image citations. */
 	baseDir?: string;
+	/** Obsidian wikilink resolutions, when the file is in a vault the Obsidian CLI knows. */
+	wiki?: WikiContext;
+}
+
+interface WikiContext {
+	/** Vault name, for obsidian:// URIs. */
+	vault: string;
+	/** Vault root directory, for loading embedded images. */
+	root: string;
+	/** Vault-relative path of the presented file; target of [[#Heading]] self-links. */
+	self: string;
+	/** Link path as written → vault-relative file path, or null when unresolved. */
+	links: Record<string, string | null>;
 }
 
 interface PresentContext {
@@ -179,7 +196,8 @@ function loadCitationImage(ref: string, baseDir?: string): CitationImage | undef
 	return result;
 }
 
-const IMAGE_CITATION_RE = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+/** ![alt](path), or an Obsidian ![[embed]] (group 2: its link path). */
+const IMAGE_CITATION_RE = /!\[[^\]]*\]\(([^)\s]+)\)|!\[\[([^[\]\n|#]+)(?:[|#][^\]\n]*)?\]\]/g;
 
 /** True when the offset sits inside a ``` fenced block (odd number of fences before it). */
 function isInsideFencedCode(text: string, offset: number): boolean {
@@ -187,16 +205,23 @@ function isInsideFencedCode(text: string, offset: number): boolean {
 	return (fences?.length ?? 0) % 2 === 1;
 }
 
-/** Split markdown into segments, expanding resolvable ![alt](path) citations into images. */
-function splitCitations(text: string, baseDir: string | undefined): CitationSegment[] {
+/** Absolute path of a resolved ![[embed]], or undefined. */
+function embedPath(linkpath: string, wiki: WikiContext | undefined): string | undefined {
+	const resolved = wiki?.links[linkpath.trim()];
+	return resolved ? resolve(wiki!.root, resolved) : undefined;
+}
+
+/** Split markdown into segments, expanding resolvable image citations and embeds into images. */
+function splitCitations(text: string, baseDir: string | undefined, wiki: WikiContext | undefined): CitationSegment[] {
 	const segments: CitationSegment[] = [];
 	let last = 0;
 	for (const match of text.matchAll(IMAGE_CITATION_RE)) {
 		const start = match.index ?? 0;
-		const image = isInsideFencedCode(text, start) ? undefined : loadCitationImage(match[1], baseDir);
+		const path = match[1] ?? embedPath(match[2]!, wiki);
+		const image = !path || isInsideFencedCode(text, start) ? undefined : loadCitationImage(path, baseDir);
 		if (!image) continue;
 		segments.push({ kind: "markdown", text: text.slice(last, start) });
-		segments.push({ kind: "image", ...image, filename: match[1] });
+		segments.push({ kind: "image", ...image, filename: match[1] ?? match[2]!.trim() });
 		last = start + match[0].length;
 	}
 	segments.push({ kind: "markdown", text: text.slice(last) });
@@ -240,8 +265,8 @@ function tableCell(text: string): string {
 	return text.replace(/\s*\r?\n\s*/g, " ").replace(/[\\`*_\]<>|~$#]/g, "\\$&");
 }
 
-function markdownTable(header: string[], rows: string[][]): string {
-	const line = (cells: string[]) => `| ${cells.map(tableCell).join(" | ")} |`;
+function markdownTable(header: string[], rows: string[][], cell: (text: string) => string = tableCell): string {
+	const line = (cells: string[]) => `| ${cells.map(cell).join(" | ")} |`;
 	return [line(header), `|${" --- |".repeat(header.length)}`, ...rows.map(line)].join("\n");
 }
 
@@ -259,7 +284,7 @@ function frontmatterText(value: unknown): string {
  * Text without frontmatter, or whose frontmatter isn't a valid YAML mapping,
  * is returned unchanged.
  */
-function frontmatterToTable(text: string): string {
+function frontmatterToTable(text: string, wiki: WikiContext | undefined): string {
 	if (!/^\uFEFF?---\r?\n/.test(text)) return text;
 	let parsed: ReturnType<typeof parseFrontmatter>;
 	try {
@@ -271,17 +296,60 @@ function frontmatterToTable(text: string): string {
 	if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) return text;
 	const entries = Object.entries(frontmatter);
 	if (entries.length === 0) return body;
-	const table = markdownTable(["Key", "Value"], entries.map(([key, value]) => [key, frontmatterText(value)]));
+	const rows = entries.map(([key, value]) => [key, frontmatterText(value)]);
+	const table = markdownTable(["Key", "Value"], rows, (cell) => linkifyWikilinks(cell, wiki, tableCell));
 	return `${table}\n\n${body}`;
 }
 
+/** Code (fenced or inline, left untouched) or an Obsidian [[link]] / ![[embed]] (group 2: inner text). */
+const CODE_OR_WIKILINK_RE = /```[\s\S]*?(?:```|$)|`[^`\n]+`|!?\[\[([^[\]\n]+?)\]\]/g;
+
+/** Split a wikilink's inner text into link path, #subpath and |alias (tables escape the pipe as \|). */
+function parseWikilink(inner: string): { path: string; subpath?: string; alias?: string } {
+	const [, target = "", alias] = /^(.*?)(?:\\?\|(.*))?$/.exec(inner) ?? [];
+	const hash = target.indexOf("#");
+	return {
+		path: (hash === -1 ? target : target.slice(0, hash)).trim(),
+		subpath: hash === -1 ? undefined : target.slice(hash + 1),
+		alias: alias?.trim() || undefined
+	};
+}
+
+function obsidianUri(wiki: WikiContext, file: string): string {
+	return `obsidian://open?vault=${encodeURIComponent(wiki.vault)}&file=${encodeURIComponent(file)}`;
+}
+
+/**
+ * Turn [[link]] and non-image ![[embed]] into markdown links to obsidian://
+ * URIs, labelled the way Obsidian shows them (alias, else "Note > Heading").
+ * Unresolved links become plain labels. Code is left alone, and so is
+ * everything when there are no resolutions (no vault, or no Obsidian CLI).
+ * `escapeText` escapes the text between links (for table cells).
+ */
+function linkifyWikilinks(text: string, wiki: WikiContext | undefined, escapeText: (text: string) => string = (t) => t): string {
+	if (!wiki) return escapeText(text);
+	let out = "";
+	let last = 0;
+	for (const match of text.matchAll(CODE_OR_WIKILINK_RE)) {
+		if (match[1] === undefined) continue;
+		const start = match.index ?? 0;
+		const { path, subpath, alias } = parseWikilink(match[1]);
+		const label = alias ?? [path, ...(subpath?.split("#") ?? [])].filter(Boolean).join(" > ");
+		const file = path ? wiki.links[path] : wiki.self;
+		out += escapeText(text.slice(last, start));
+		out += file ? `[${tableCell(label)}](<${obsidianUri(wiki, file)}>)` : tableCell(label);
+		last = start + match[0].length;
+	}
+	return out + escapeText(text.slice(last));
+}
+
 /** Compose markdown segments and image components; unresolvable citations stay literal. */
-function composeMarkdown(text: string, baseDir: string | undefined, theme: RenderTheme): Component {
+function composeMarkdown(text: string, baseDir: string | undefined, wiki: WikiContext | undefined, theme: RenderTheme): Component {
 	const mdTheme = getMarkdownTheme();
-	const components = splitCitations(text, baseDir).map((segment) =>
+	const components = splitCitations(text, baseDir, wiki).map((segment) =>
 		segment.kind === "image"
 			? imageComponent({ base64: segment.base64, mime: segment.mime, filename: segment.filename }, theme)
-			: new Markdown(segment.text, 0, 0, mdTheme)
+			: new Markdown(linkifyWikilinks(segment.text, wiki), 0, 0, mdTheme)
 	);
 	return components.length === 1 ? components[0]! : new VStack(components);
 }
@@ -384,7 +452,7 @@ const CONTENT_BUILDERS: Record<
 		const mdTheme = getMarkdownTheme();
 		// Markdown files render as markdown; everything else as plain/highlighted
 		// lines, so logs and .txt never get markdown treatment.
-		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(frontmatterToTable(data.text), data.baseDir, theme);
+		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(frontmatterToTable(data.text, data.wiki), data.baseDir, data.wiki, theme);
 		if (/\.(csv|tsv)$/i.test(data.label)) return delimitedComponent(data.text, data.label, mdTheme);
 		return codeComponent(data.text, getLanguageFromPath(data.label), mdTheme);
 	}
@@ -451,11 +519,73 @@ async function presentImage(toolCtx: PresentContext, buf: Buffer, mime: string) 
 	);
 }
 
-function presentText(toolCtx: PresentContext, buf: Buffer) {
+/** Run the Obsidian CLI; undefined when it's missing, fails, or reports an error. */
+async function obsidianCli(args: string[]): Promise<string | undefined> {
+	try {
+		const { stdout } = await execFileAsync("obsidian", args, { timeout: OBSIDIAN_CLI_TIMEOUT_MS, windowsHide: true });
+		// The CLI reports errors on stdout with a zero exit code.
+		return /^Error:/m.test(stdout) ? undefined : stdout;
+	} catch {
+		return undefined;
+	}
+}
+
+let vaultsPromise: Promise<Array<{ name: string; root: string }>> | undefined;
+
+/** Vaults the Obsidian CLI knows, read once per process. */
+function obsidianVaults(): Promise<Array<{ name: string; root: string }>> {
+	vaultsPromise ??= obsidianCli(["vaults", "verbose"]).then((out) =>
+		(out ?? "")
+			.split(/\r?\n/)
+			.map((line) => line.split("\t"))
+			.filter((cols) => cols.length === 2 && cols[0] && cols[1])
+			.map(([name, root]) => ({ name: name!, root: resolve(root!) }))
+	);
+	return vaultsPromise;
+}
+
+/** Vault-relative path (forward slashes) when `file` is inside `root`. */
+function vaultRelative(root: string, file: string): string | undefined {
+	const rel = relative(root, file);
+	return rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel.split(sep).join("/") : undefined;
+}
+
+/**
+ * Resolve the file's [[wikilinks]] with Obsidian's own resolver, through the
+ * Obsidian CLI, so they match what Obsidian opens. Undefined when the file has
+ * no wikilinks, isn't in a known vault, or the CLI is unavailable.
+ */
+async function resolveWikilinks(text: string, file: string): Promise<WikiContext | undefined> {
+	const paths = new Set<string>();
+	for (const match of text.matchAll(CODE_OR_WIKILINK_RE)) {
+		if (match[1] !== undefined) paths.add(parseWikilink(match[1]).path);
+	}
+	paths.delete("");
+	if (paths.size === 0) return undefined;
+	// The most specific vault wins when vaults are nested.
+	const vault = (await obsidianVaults())
+		.map((v) => ({ ...v, self: vaultRelative(v.root, file) }))
+		.filter((v) => v.self)
+		.sort((a, b) => b.root.length - a.root.length)[0];
+	if (!vault) return undefined;
+	const code = `JSON.stringify(Object.fromEntries(${JSON.stringify([...paths])}.map((p) => [p, app.metadataCache.getFirstLinkpathDest(p, ${JSON.stringify(vault.self)})?.path ?? null])))`;
+	const out = await obsidianCli([`vault=${vault.name}`, "eval", `code=${code}`]);
+	try {
+		const links = JSON.parse(out!.replace(/^\s*=>\s*/, "")) as Record<string, string | null>;
+		return { vault: vault.name, root: vault.root, self: vault.self!, links };
+	} catch {
+		return undefined;
+	}
+}
+
+async function presentText(toolCtx: PresentContext, buf: Buffer) {
 	const { pi, params, ref } = toolCtx;
+	const text = buf.toString("utf8");
+	const local = !HTTP_RE.test(ref);
 	// Resolve relative image citations against the presented file's directory.
-	const baseDir = HTTP_RE.test(ref) ? undefined : dirname(ref);
-	pi.appendEntry<PresentEntryData>(ENTRY_TYPE, { kind: "text", label: ref, title: params.title, text: buf.toString("utf8"), baseDir });
+	const baseDir = local ? dirname(ref) : undefined;
+	const wiki = local && /\.mdx?$/i.test(ref) ? await resolveWikilinks(text, ref) : undefined;
+	pi.appendEntry<PresentEntryData>(ENTRY_TYPE, { kind: "text", label: ref, title: params.title, text, baseDir, wiki });
 	return toolResult(
 		`Rendered text from ${ref} (${buf.length} bytes) inline in the transcript. Content was not added to the conversation context.`,
 		{ label: ref, kind: "text" }
