@@ -22,18 +22,25 @@
   labelled by alias or as "Note > Heading". Unresolved links show as plain
   text, image embeds (`![[pic.png]]`) render as images, and note embeds
   (`![[Note]]`, `![[Note#Heading]]`, `![[Note#^block]]`) are embedded: the
-  note, section or block is read in the same CLI call and shown as a nested
-  quote titled with a link to it, up to 3 levels of embeds inside embeds.
-  Other embeds (bases, canvases) render as links. Frontmatter values are
-  linked too.
+  note, section or block is read in the same CLI call and shown as a box
+  titled with a link to it, up to 3 levels of embeds inside embeds. Other
+  embeds (bases, canvases) render as links. Frontmatter values are linked
+  too. Code is left alone. Without the CLI, or outside a vault, wikilinks
+  stay as written.
 - Obsidian bases: presenting a `.base` file in a vault queries each of its
   views through the Obsidian CLI (`base:query`) and shows one table per
   view, titled with the view name and result count. The file-name column
   links to each note, and `[[links]]` in property values are resolved and
   linked. Too narrow for a view's columns, its rows show one per line with
   their non-empty values. Without the CLI, or outside a vault, the base's
-  YAML is shown, highlighted. Code is left alone. Without
-  the CLI, or outside a vault, wikilinks stay as written.
+  YAML is shown, highlighted.
+- Obsidian callouts (`> [!type] Title`) in presented markdown render as
+  boxes: `╭─ <icon> <title> ───╮` over the body, closed below, the border
+  colored by callout type (success, warning, error, accent, muted) with a
+  single-width icon per type and its aliases. Foldable callouts show their
+  body, marked ▸ (folded by default) or ▾. Bodies are parsed again, so
+  nested callouts nest as boxes; titles render inline markdown and links.
+  Note embeds use the same box, titled ↳ with a link to the embedded note.
 
 ## 0.3.0 - 2026-12-06
 

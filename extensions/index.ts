@@ -18,7 +18,18 @@
  */
 
 import { convertToPng, getLanguageFromPath, getMarkdownTheme, parseFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Box, type Component, getCapabilities, Image, Markdown, Spacer, Text, VStack, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	Box,
+	type Component,
+	getCapabilities,
+	Image,
+	Markdown,
+	Spacer,
+	Text,
+	truncateToWidth,
+	VStack,
+	visibleWidth
+} from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -384,18 +395,150 @@ function expandEmbeds(text: string, wiki: WikiContext | undefined, depth = 0): s
 		const rest = text[offset + match.length];
 		const close = `\n${quote.trimEnd()}`;
 		const trail = rest === undefined || rest === "\n" || rest === "\r" ? close : `${close}\n${quote}`;
-		return `${lead}> [[${inner}]]\n${prefix.trimEnd()}\n${body.join("\n")}${trail}`;
+		// Titled as an "embed" callout, so it renders as a box like other callouts.
+		return `${lead}> [!${EMBED_CALLOUT}] [[${inner}]]\n${body.join("\n")}${trail}`;
 	});
+}
+
+/** Callout type given to expanded ![[note]] embeds, so they render as boxes. */
+const EMBED_CALLOUT = "embed";
+
+/**
+ * Icon and border color per Obsidian callout type (aliases included). Icons
+ * are single-width symbols rather than emoji, whose width varies between
+ * terminals and would misalign the box's right border.
+ */
+const CALLOUT_STYLES: Record<string, { icon: string; color: string }> = (() => {
+	const styles: Record<string, { icon: string; color: string }> = {};
+	const add = (icon: string, color: string, ...types: string[]) => {
+		for (const type of types) styles[type] = { icon, color };
+	};
+	add("✎", "accent", "note");
+	add("≡", "accent", "abstract", "summary", "tldr");
+	add("ℹ", "accent", "info");
+	add("☐", "accent", "todo");
+	add("✦", "accent", "tip", "hint", "important");
+	add("✓", "success", "success", "check", "done");
+	add("?", "warning", "question", "help", "faq");
+	add("⚠", "warning", "warning", "caution", "attention");
+	add("✗", "error", "failure", "fail", "missing");
+	add("ϟ", "error", "danger", "error");
+	add("✱", "error", "bug");
+	add("☰", "accent", "example");
+	add("❝", "muted", "quote", "cite");
+	add("↳", "borderMuted", EMBED_CALLOUT);
+	return styles;
+})();
+
+type CalloutBlock = { kind: "callout"; type: string; fold: "" | "+" | "-"; title: string; body: string };
+type MarkdownBlock = { kind: "markdown"; text: string };
+
+/** `> [!type]± Title` opening a blockquote. */
+const CALLOUT_RE = /^ {0,3}>[ \t]?\[!([^\]\s]+)\]([+-]?)[ \t]*(.*)$/;
+const FENCE_RE = /^ {0,3}(```|~~~)/;
+
+/**
+ * Split markdown into top-level callouts and the markdown between them. A
+ * callout runs while lines stay in its blockquote; its body has one quote
+ * level removed, so callouts nested inside it surface on the next pass.
+ * Fenced code is never searched.
+ */
+function splitCallouts(text: string): Array<CalloutBlock | MarkdownBlock> {
+	const blocks: Array<CalloutBlock | MarkdownBlock> = [];
+	const lines = text.split(/\r?\n/);
+	let markdown: string[] = [];
+	let fence: string | undefined;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		const fenceMark = FENCE_RE.exec(line)?.[1];
+		if (fenceMark && (!fence || fence === fenceMark)) fence = fence ? undefined : fenceMark;
+		const match = fence ? undefined : CALLOUT_RE.exec(line);
+		if (!match) {
+			markdown.push(line);
+			continue;
+		}
+		const body: string[] = [];
+		while (i + 1 < lines.length && /^ {0,3}>/.test(lines[i + 1]!)) body.push(lines[++i]!.replace(/^ {0,3}>[ \t]?/, ""));
+		if (markdown.length > 0) blocks.push({ kind: "markdown", text: markdown.join("\n") });
+		markdown = [];
+		blocks.push({ kind: "callout", type: match[1]!.toLowerCase(), fold: match[2] as CalloutBlock["fold"], title: match[3]!.trim(), body: body.join("\n") });
+	}
+	if (markdown.length > 0) blocks.push({ kind: "markdown", text: markdown.join("\n") });
+	return blocks;
+}
+
+/** Width to render a title at so pi's markdown never wraps it; the result is trimmed. */
+const ONE_LINE_WIDTH = 10_000;
+
+/** A title as one line of inline markdown (bold, code, [[links]]), rendered by pi's markdown. */
+function inlineMarkdown(text: string, wiki: WikiContext | undefined, mdTheme: ReturnType<typeof getMarkdownTheme>): string {
+	const [line = ""] = new Markdown(linkifyWikilinks(text, wiki), 0, 0, mdTheme).render(ONE_LINE_WIDTH);
+	return line.replace(/\s+$/, "");
+}
+
+/**
+ * An Obsidian callout as a box: `╭─ <icon> <title> ───╮`, the body between
+ * `│ … │` rails, `╰───╯` below, the border colored by callout type. Foldable
+ * callouts show their body anyway, marked ▸ (folded by default) or ▾.
+ */
+function calloutComponent(
+	block: CalloutBlock,
+	body: Component | undefined,
+	wiki: WikiContext | undefined,
+	theme: RenderTheme,
+	mdTheme: ReturnType<typeof getMarkdownTheme>
+): Component {
+	const style = CALLOUT_STYLES[block.type] ?? { icon: "✎", color: "accent" };
+	const paint = (text: string) => theme.fg(style.color, text);
+	const fold = block.fold === "-" ? "▸ " : block.fold === "+" ? "▾ " : "";
+	const title = block.title || block.type.charAt(0).toUpperCase() + block.type.slice(1);
+	const label = `${paint(style.icon)} ${fold}${theme.bold(inlineMarkdown(title, wiki, mdTheme))}`;
+	return {
+		render: (width) => {
+			// Too narrow for borders: just the body.
+			if (width < 8) return body?.render(width) ?? [];
+			const inner = width - 4;
+			const head = visibleWidth(label) > width - 6 ? truncateToWidth(label, width - 6, "…") : label;
+			const lines = [`${paint("╭─ ")}${head} ${paint(`${"─".repeat(Math.max(1, width - 5 - visibleWidth(head)))}╮`)}`];
+			for (const line of body?.render(inner) ?? []) {
+				const fitted = visibleWidth(line) > inner ? truncateToWidth(line, inner) : line;
+				lines.push(`${paint("│")} ${fitted}${" ".repeat(Math.max(0, inner - visibleWidth(fitted)))} ${paint("│")}`);
+			}
+			lines.push(paint(`╰${"─".repeat(width - 2)}╯`));
+			return lines;
+		},
+		invalidate: () => body?.invalidate()
+	};
 }
 
 /** Compose markdown segments and image components; unresolvable citations stay literal. */
 function composeMarkdown(text: string, baseDir: string | undefined, wiki: WikiContext | undefined, theme: RenderTheme): Component {
 	const mdTheme = getMarkdownTheme();
-	const components = splitCitations(text, baseDir, wiki).map((segment) =>
-		segment.kind === "image"
-			? imageComponent({ base64: segment.base64, mime: segment.mime, filename: segment.filename }, theme)
-			: new Markdown(linkifyWikilinks(segment.text, wiki), 0, 0, mdTheme)
-	);
+	const components: Component[] = [];
+	// A blank line separates a callout box from whatever comes before or after it.
+	let afterCallout = false;
+	for (const block of splitCallouts(text)) {
+		if (block.kind === "callout") {
+			// Callout bodies compose recursively, so nested callouts become nested boxes.
+			const body = block.body.trim() ? composeMarkdown(block.body, baseDir, wiki, theme) : undefined;
+			if (components.length > 0) components.push(new Spacer(1));
+			components.push(calloutComponent(block, body, wiki, theme, mdTheme));
+			afterCallout = true;
+			continue;
+		}
+		for (const segment of splitCitations(block.text, baseDir, wiki)) {
+			if (segment.kind === "markdown" && !segment.text.trim()) continue;
+			if (afterCallout) components.push(new Spacer(1));
+			afterCallout = false;
+			// Leading blank lines would double the spacing after a callout.
+			components.push(
+				segment.kind === "image"
+					? imageComponent({ base64: segment.base64, mime: segment.mime, filename: segment.filename }, theme)
+					: new Markdown(linkifyWikilinks(segment.text.replace(/^(?:[ \t]*\r?\n)+/, ""), wiki), 0, 0, mdTheme)
+			);
+		}
+	}
+	if (components.length === 0) return new Text("", 0, 0);
 	return components.length === 1 ? components[0]! : new VStack(components);
 }
 

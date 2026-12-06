@@ -40,12 +40,16 @@ Obsidian wikilinks (`[[Note]]`, `[[Note#Heading|alias]]`, `![[pic.png]]`) in a
 presented note are resolved through the Obsidian CLI when the note is in one
 of its vaults: links become clickable `obsidian://` links, image embeds render
 inline, and note embeds (`![[Note#Heading]]`) show the embedded note or
-section as a nested quote. This needs the `obsidian` command on `PATH` and the
+section in a box. This needs the `obsidian` command on `PATH` and the
 Obsidian app running; otherwise wikilinks stay as written.
 
 Presenting an Obsidian `.base` file shows each of its views as a table of
 query results (through the same CLI), with notes linked; without the CLI it
 shows the base's YAML.
+
+Obsidian callouts in a presented note render as boxes titled with an icon
+and the callout title, colored by type; nested callouts and embedded notes
+nest as boxes too.
 
 When rendering isn't possible — a terminal without graphics support, a
 failed pull, text larger than 200 KB — the tool falls back to a clickable
