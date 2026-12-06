@@ -16,24 +16,32 @@
   the raw text is shown instead of a table that breaks words mid-cell.
 - Frontmatter and CSV cells are escaped so values show literally instead of
   turning into emphasis, links or math.
-- Obsidian wikilinks in presented markdown: when the file is in a vault the
-  Obsidian CLI knows, `[[links]]` are resolved with Obsidian's own resolver
-  (one CLI call per present) and rendered as clickable `obsidian://` links,
+- Obsidian support through a render-context request on `pi.events`
+  (`obsidian-codemode:render-context`), answered by an Obsidian extension
+  such as pi-obsidian-codemode in one call per present. present doesn't talk
+  to Obsidian itself; without a responder, or outside an open vault, notes
+  render as plain markdown. The items below need it.
+- Obsidian wikilinks in presented markdown: `[[links]]` are resolved with
+  Obsidian's own resolver and rendered as clickable `obsidian://` links,
   labelled by alias or as "Note > Heading". Unresolved links show as plain
   text, image embeds (`![[pic.png]]`) render as images, and note embeds
   (`![[Note]]`, `![[Note#Heading]]`, `![[Note#^block]]`) are embedded: the
-  note, section or block is read in the same CLI call and shown as a box
-  titled with a link to it, up to 3 levels of embeds inside embeds. Other
-  embeds (bases, canvases) render as links. Frontmatter values are linked
-  too. Code is left alone. Without the CLI, or outside a vault, wikilinks
-  stay as written.
-- Obsidian bases: presenting a `.base` file in a vault queries each of its
-  views through the Obsidian CLI (`base:query`) and shows one table per
-  view, titled with the view name and result count. The file-name column
-  links to each note, and `[[links]]` in property values are resolved and
-  linked. Too narrow for a view's columns, its rows show one per line with
-  their non-empty values. Without the CLI, or outside a vault, the base's
-  YAML is shown, highlighted.
+  note, section or block is shown as a box titled with a link to it, up to
+  3 levels of embeds inside embeds. Base embeds (`![[Tasks.base]]`,
+  `![[Tasks.base#View]]`) show the base's tables in the same box; other
+  embeds (canvases) render as links. Frontmatter values are linked too. Code
+  is left alone.
+- Obsidian bases: presenting a `.base` file shows one table per view, titled
+  with the view name and result count, columns named as in Obsidian. The
+  file-name column links to each note, link values link to theirs, and dates,
+  durations and lists show as Obsidian prints them. Too narrow for a view's
+  columns, its rows show one per line with their non-empty values. Without
+  query results the base's YAML is shown, highlighted, under the query error
+  if there was one.
+- Obsidian query blocks: ` ```dataview ` blocks show Dataview's results and
+  ` ```base ` blocks show their views as tables, both evaluated with the
+  note as `this`, also inside callouts and embedded notes. A failed query
+  shows its error.
 - Obsidian callouts (`> [!type] Title`) in presented markdown render as
   boxes: `╭─ <icon> <title> ───╮` over the body, closed below, the border
   colored by callout type (success, warning, error, accent, muted) with a

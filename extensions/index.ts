@@ -30,13 +30,11 @@ import {
 	VStack,
 	visibleWidth
 } from "@earendil-works/pi-tui";
-import { execFile } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import { Type } from "typebox";
 
 const ENTRY_TYPE = "present";
@@ -51,10 +49,16 @@ const THEME_BG_TOKEN = "customMessageBg";
 const THEME_FG_TOKEN = "toolOutput";
 const THEME_HEADING_TOKEN = "mdHeading";
 const HTTP_RE = /^https?:\/\//i;
-const OBSIDIAN_CLI_TIMEOUT_MS = 5_000;
 /** How many levels of ![[note]] inside embedded notes get expanded. */
 const MAX_EMBED_DEPTH = 3;
-const execFileAsync = promisify(execFile);
+/**
+ * pi.events channel on which an Obsidian extension (pi-obsidian-codemode) answers
+ * render-context requests: resolved [[links]], embeds, and query block results.
+ * Without one installed, notes render as plain markdown.
+ */
+const RENDER_CONTEXT_CHANNEL = "obsidian-codemode:render-context";
+/** Code fence language given to expanded ![[X.base]] embeds, so they render as base tables. */
+const BASE_EMBED_LANG = "present-base-embed";
 
 /** Magic-byte signatures, checked in order; no dependencies, extension never trusted. */
 const SNIFFERS: Array<{ mime: string; test: (buf: Buffer) => boolean }> = [
@@ -88,19 +92,38 @@ interface PresentEntryData {
 	text?: string;
 	/** Directory of the presented file, for resolving relative image citations. */
 	baseDir?: string;
-	/** Obsidian wikilink resolutions, when the file is in a vault the Obsidian CLI knows. */
+	/** Obsidian render context, when the file is in a vault an Obsidian extension answered for. */
 	wiki?: WikiContext;
-	/** Query results of a presented Obsidian .base file, per view. */
+	/** Query results of a presented Obsidian .base file. */
 	base?: BaseResult;
+}
+
+/** One evaluated view of an Obsidian base. */
+interface BaseView {
+	name: string;
+	/** Property ids (file.name, note.x, formula.y) and their display names. */
+	columns: Array<{ id: string; name: string }>;
+	/** All matching rows; `rows` stops at MAX_TABLE_ROWS. */
+	total: number;
+	/** Values are typed: links {raw, path, display}, dates {date}, durations {duration}, lists as arrays. */
+	rows: Array<{ path: string; values: Record<string, unknown> }>;
 }
 
 interface BaseResult {
 	/** Vault name, for obsidian:// URIs. */
 	vault: string;
-	/** Rows keyed by column display name, plus `path`; null when the view's query failed. */
-	views: Array<{ name?: string; rows: Array<Record<string, unknown>> | null }>;
-	/** Resolutions for [[links]] in cell values. */
-	wiki?: WikiContext;
+	views?: BaseView[];
+	error?: string;
+}
+
+/** A ```dataview or ```base block's result, matched to the block by language and source. */
+interface QueryBlockResult {
+	lang: string;
+	source: string;
+	/** Dataview's own rendering of the result, as markdown. */
+	markdown?: string;
+	views?: BaseView[];
+	error?: string;
 }
 
 interface WikiContext {
@@ -112,8 +135,10 @@ interface WikiContext {
 	self: string;
 	/** Link path as written → vault-relative file path, or null when unresolved. */
 	links: Record<string, string | null>;
-	/** Note embed text as written (inside ![[ ]]) → embedded note path and content. */
-	embeds?: Record<string, { path: string; text: string }>;
+	/** Embed text as written (inside ![[ ]]) → the embedded note's content, or a base's views. */
+	embeds?: Record<string, { path: string; text?: string; views?: BaseView[]; error?: string }>;
+	/** Results of the ```dataview / ```base blocks in the note and its embeds. */
+	blocks?: QueryBlockResult[];
 }
 
 interface PresentContext {
@@ -349,7 +374,7 @@ function obsidianUri(vault: { vault: string }, file: string): string {
  * Turn [[link]] and non-image ![[embed]] into markdown links to obsidian://
  * URIs, labelled the way Obsidian shows them (alias, else "Note > Heading").
  * Unresolved links become plain labels. Code is left alone, and so is
- * everything when there are no resolutions (no vault, or no Obsidian CLI).
+ * everything when there are no resolutions (no vault, or no Obsidian extension).
  * `escapeText` escapes the text between links (for table cells).
  */
 function linkifyWikilinks(text: string, wiki: WikiContext | undefined, escapeText: (text: string) => string = (t) => t): string {
@@ -373,8 +398,9 @@ function linkifyWikilinks(text: string, wiki: WikiContext | undefined, escapeTex
  * Replace each resolved ![[note]] embed (outside code) with the note's content
  * as a nested blockquote titled by a [[link]] to it, the way Obsidian shows an
  * embedded note in a framed box. Embeds inside embeds expand too, up to the
- * depth that was collected. Works inside callouts and quotes: continuation
- * lines repeat the embed line's quote markers.
+ * depth that was collected. Embedded bases get the same box around their
+ * tables. Works inside callouts and quotes: continuation lines repeat the
+ * embed line's quote markers.
  */
 function expandEmbeds(text: string, wiki: WikiContext | undefined, depth = 0): string {
 	if (!wiki?.embeds || depth > MAX_EMBED_DEPTH) return text;
@@ -385,7 +411,9 @@ function expandEmbeds(text: string, wiki: WikiContext | undefined, depth = 0): s
 		const before = text.slice(lineStart, offset);
 		const quote = "> ".repeat(before.match(/^[ \t]*(?:>[ \t]?)*/)![0].split(">").length - 1);
 		const prefix = `${quote}> `;
-		const body = expandEmbeds(embed.text, wiki, depth + 1)
+		// A base embed's body is a marker fence that composeMarkdown swaps for its tables.
+		const content = embed.text ?? ["```" + BASE_EMBED_LANG, inner, "```"].join("\n");
+		const body = (embed.text === undefined ? content : expandEmbeds(content, wiki, depth + 1))
 			.split("\n")
 			.map((line) => (line ? prefix + line : prefix.trimEnd()));
 		// Mid-line embeds start a new line. A bare quote line after the body closes
@@ -432,24 +460,44 @@ const CALLOUT_STYLES: Record<string, { icon: string; color: string }> = (() => {
 
 type CalloutBlock = { kind: "callout"; type: string; fold: "" | "+" | "-"; title: string; body: string };
 type MarkdownBlock = { kind: "markdown"; text: string };
+/** A ```dataview / ```base block (or an expanded base embed), to be swapped for its result. */
+type QueryBlock = { kind: "query"; lang: string; source: string; raw: string };
 
 /** `> [!type]± Title` opening a blockquote. */
 const CALLOUT_RE = /^ {0,3}>[ \t]?\[!([^\]\s]+)\]([+-]?)[ \t]*(.*)$/;
 const FENCE_RE = /^ {0,3}(```|~~~)/;
+/** Opening fence of a block whose result Obsidian shows instead of the code (group 1: fence, 2: language). */
+const QUERY_FENCE_RE = new RegExp(`^ {0,3}(\`{3,}|~{3,})[ \\t]*(dataview|base|${BASE_EMBED_LANG})[ \\t]*$`, "i");
 
 /**
  * Split markdown into top-level callouts and the markdown between them. A
  * callout runs while lines stay in its blockquote; its body has one quote
  * level removed, so callouts nested inside it surface on the next pass.
- * Fenced code is never searched.
+ * Fenced code is never searched; ```dataview and ```base fences become query
+ * blocks.
  */
-function splitCallouts(text: string): Array<CalloutBlock | MarkdownBlock> {
-	const blocks: Array<CalloutBlock | MarkdownBlock> = [];
+function splitCallouts(text: string): Array<CalloutBlock | MarkdownBlock | QueryBlock> {
+	const blocks: Array<CalloutBlock | MarkdownBlock | QueryBlock> = [];
 	const lines = text.split(/\r?\n/);
 	let markdown: string[] = [];
 	let fence: string | undefined;
+	const flush = () => {
+		if (markdown.length > 0) blocks.push({ kind: "markdown", text: markdown.join("\n") });
+		markdown = [];
+	};
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
+		const query = fence ? undefined : QUERY_FENCE_RE.exec(line);
+		if (query) {
+			const [, mark, lang] = query;
+			const close = new RegExp(`^ {0,3}${mark![0] === "`" ? "`" : "~"}{${mark!.length},}[ \\t]*$`);
+			const body: string[] = [];
+			while (i + 1 < lines.length && !close.test(lines[i + 1]!)) body.push(lines[++i]!);
+			const closing = i + 1 < lines.length ? lines[++i]! : "";
+			flush();
+			blocks.push({ kind: "query", lang: lang!.toLowerCase(), source: querySource(body), raw: [line, ...body, closing].join("\n") });
+			continue;
+		}
 		const fenceMark = FENCE_RE.exec(line)?.[1];
 		if (fenceMark && (!fence || fence === fenceMark)) fence = fence ? undefined : fenceMark;
 		const match = fence ? undefined : CALLOUT_RE.exec(line);
@@ -459,12 +507,19 @@ function splitCallouts(text: string): Array<CalloutBlock | MarkdownBlock> {
 		}
 		const body: string[] = [];
 		while (i + 1 < lines.length && /^ {0,3}>/.test(lines[i + 1]!)) body.push(lines[++i]!.replace(/^ {0,3}>[ \t]?/, ""));
-		if (markdown.length > 0) blocks.push({ kind: "markdown", text: markdown.join("\n") });
-		markdown = [];
+		flush();
 		blocks.push({ kind: "callout", type: match[1]!.toLowerCase(), fold: match[2] as CalloutBlock["fold"], title: match[3]!.trim(), body: body.join("\n") });
 	}
-	if (markdown.length > 0) blocks.push({ kind: "markdown", text: markdown.join("\n") });
+	flush();
 	return blocks;
+}
+
+/** A query block's key, normalized like the render context's: line ends trimmed, then the whole. */
+function querySource(lines: string[]): string {
+	return lines
+		.map((line) => line.replace(/\s+$/, ""))
+		.join("\n")
+		.trim();
 }
 
 /** Width to render a title at so pi's markdown never wraps it; the result is trimmed. */
@@ -511,22 +566,52 @@ function calloutComponent(
 	};
 }
 
+/**
+ * A ```dataview / ```base block's result the way Obsidian shows it in place of
+ * the code: Dataview's markdown, or base tables. A failed query shows its error.
+ * Undefined when there is no result (no Obsidian extension answered), so the
+ * block stays code.
+ */
+function queryComponent(
+	block: QueryBlock,
+	baseDir: string | undefined,
+	wiki: WikiContext | undefined,
+	theme: RenderTheme,
+	mdTheme: ReturnType<typeof getMarkdownTheme>
+): Component | undefined {
+	const result: Omit<QueryBlockResult, "lang" | "source"> | undefined =
+		block.lang === BASE_EMBED_LANG
+			? wiki?.embeds?.[block.source]
+			: wiki?.blocks?.find((b) => b.lang === block.lang && b.source === block.source);
+	if (!result || !wiki) return undefined;
+	if (result.error) return new Text(theme.fg("error", `⚠ ${block.lang === BASE_EMBED_LANG ? "base" : block.lang} query failed: ${result.error}`), 0, 0);
+	if (result.views) return baseComponent(result.views, wiki.vault, mdTheme);
+	if (!result.markdown?.trim()) return new Text(theme.fg("muted", "No results"), 0, 0);
+	return composeMarkdown(result.markdown, baseDir, wiki, theme);
+}
+
 /** Compose markdown segments and image components; unresolvable citations stay literal. */
 function composeMarkdown(text: string, baseDir: string | undefined, wiki: WikiContext | undefined, theme: RenderTheme): Component {
 	const mdTheme = getMarkdownTheme();
 	const components: Component[] = [];
-	// A blank line separates a callout box from whatever comes before or after it.
+	// A blank line separates a callout box or query result from whatever comes before or after it.
 	let afterCallout = false;
 	for (const block of splitCallouts(text)) {
-		if (block.kind === "callout") {
-			// Callout bodies compose recursively, so nested callouts become nested boxes.
-			const body = block.body.trim() ? composeMarkdown(block.body, baseDir, wiki, theme) : undefined;
+		const standalone =
+			block.kind === "callout"
+				? // Callout bodies compose recursively, so nested callouts become nested boxes.
+					calloutComponent(block, block.body.trim() ? composeMarkdown(block.body, baseDir, wiki, theme) : undefined, wiki, theme, mdTheme)
+				: block.kind === "query"
+					? queryComponent(block, baseDir, wiki, theme, mdTheme)
+					: undefined;
+		if (standalone) {
 			if (components.length > 0) components.push(new Spacer(1));
-			components.push(calloutComponent(block, body, wiki, theme, mdTheme));
+			components.push(standalone);
 			afterCallout = true;
 			continue;
 		}
-		for (const segment of splitCitations(block.text, baseDir, wiki)) {
+		const markdownText = block.kind === "callout" ? "" : block.kind === "query" ? block.raw : block.text;
+		for (const segment of splitCitations(markdownText, baseDir, wiki)) {
 			if (segment.kind === "markdown" && !segment.text.trim()) continue;
 			if (afterCallout) components.push(new Spacer(1));
 			afterCallout = false;
@@ -609,10 +694,12 @@ function fittedTable(
 	rows: string[][],
 	toMarkdown: (shown: string[][]) => string,
 	fallback: Component,
-	mdTheme: ReturnType<typeof getMarkdownTheme>
+	mdTheme: ReturnType<typeof getMarkdownTheme>,
+	/** Row count when `rows` is already cut short. */
+	total = rows.length
 ): Component {
 	const shown = rows.slice(0, MAX_TABLE_ROWS);
-	const hidden = rows.length - shown.length;
+	const hidden = total - shown.length;
 	const table = new Markdown(toMarkdown(shown) + (hidden > 0 ? `\n\n_… ${hidden} more rows not shown_` : ""), 0, 0, mdTheme);
 	// Narrowest unbroken layout: each column as wide as its longest word, plus "│ " … " │" borders.
 	const longestWord = (cell: string) =>
@@ -629,47 +716,67 @@ function fittedTable(
 }
 
 /**
+ * A base value as plain text (for measuring) and as table-cell markdown: links
+ * point into Obsidian, dates and durations show as Obsidian prints them, lists
+ * join with commas.
+ */
+function baseValue(value: unknown, vault: string): { text: string; md: string } {
+	if (value === null || value === undefined) return { text: "", md: "" };
+	if (Array.isArray(value)) {
+		const parts = value.map((item) => baseValue(item, vault)).filter((part) => part.text);
+		return { text: parts.map((part) => part.text).join(", "), md: parts.map((part) => part.md).join(", ") };
+	}
+	if (typeof value === "object") {
+		const v = value as Record<string, unknown>;
+		if ("raw" in v && "display" in v) {
+			const text = String(v.display);
+			return { text, md: typeof v.path === "string" ? `[${tableCell(text)}](<${obsidianUri({ vault }, v.path)}>)` : tableCell(text) };
+		}
+		const text = "date" in v ? String(v.date) : "duration" in v ? String(v.duration) : "error" in v ? `⚠ ${String(v.error)}` : JSON.stringify(value);
+		return { text, md: tableCell(text) };
+	}
+	const text = String(value);
+	return { text, md: tableCell(text) };
+}
+
+/**
  * An Obsidian base: one table per view, the file-name column linked to each
  * note. When a view's table is too wide, its rows show one per line with the
  * non-empty values, which reads better than squeezed columns.
  */
-function baseComponent(base: BaseResult, mdTheme: ReturnType<typeof getMarkdownTheme>): Component {
+function baseComponent(views: BaseView[], vault: string, mdTheme: ReturnType<typeof getMarkdownTheme>): Component {
 	const parts: Component[] = [];
-	for (const [index, view] of base.views.entries()) {
+	for (const [index, view] of views.entries()) {
 		if (index > 0) parts.push(new Spacer(1));
-		const count = view.rows ? `${view.rows.length} result${view.rows.length === 1 ? "" : "s"}` : "query failed";
-		parts.push(new Markdown(`**${tableCell(view.name ?? "View")}** · ${count}`, 0, 0, mdTheme));
-		if (!view.rows?.length) continue;
-		const header = [...new Set(view.rows.flatMap((row) => Object.keys(row)))].filter((key) => key !== "path");
-		const records = view.rows.map((row) => ({
-			path: typeof row.path === "string" ? row.path : undefined,
-			cells: header.map((key) => frontmatterText(row[key]))
-		}));
-		// The cell holding the note's name links to it in Obsidian.
-		const cell = (record: (typeof records)[number], i: number): string => {
-			const text = record.cells[i]!;
-			const isName = record.path && text && text === basename(record.path).replace(/\.md$/i, "");
-			return isName ? `[${tableCell(text)}](<${obsidianUri(base, record.path!)}>)` : linkifyWikilinks(text, base.wiki, tableCell);
-		};
+		parts.push(new Markdown(`**${tableCell(view.name)}** · ${view.total} result${view.total === 1 ? "" : "s"}`, 0, 0, mdTheme));
+		if (view.rows.length === 0 || view.columns.length === 0) continue;
+		const header = view.columns.map((column) => column.name);
+		const records = view.rows.map((row) =>
+			view.columns.map((column) => {
+				const cell = baseValue(row.values[column.id], vault);
+				// The note's name links to the note.
+				return column.id === "file.name" && cell.text ? { ...cell, md: `[${tableCell(cell.text)}](<${obsidianUri({ vault }, row.path)}>)` } : cell;
+			})
+		);
 		const line = (cells: string[]) => `| ${cells.join(" | ")} |`;
 		const toMarkdown = (shown: string[][]) =>
 			[
 				line(header.map(tableCell)),
 				`|${" --- |".repeat(header.length)}`,
-				...records.slice(0, shown.length).map((r) => line(header.map((_, i) => cell(r, i))))
+				...records.slice(0, shown.length).map((cells) => line(cells.map((cell) => cell.md)))
 			].join("\n");
-		const list = records
-			.slice(0, MAX_TABLE_ROWS)
-			.map((r) => {
-				const [first, ...rest] = header.map((key, i) => ({ key, value: r.cells[i]!, md: cell(r, i) }));
-				const details = rest.filter((c) => c.value).map((c) => `${tableCell(c.key)}: ${c.md}`);
+		const shown = records.slice(0, MAX_TABLE_ROWS);
+		const list = shown
+			.map(([first, ...rest]) => {
+				const details = rest.flatMap((cell, i) => (cell.text ? [`${tableCell(header[i + 1]!)}: ${cell.md}`] : []));
 				return `- **${first!.md || "—"}**${details.length ? ` · ${details.join(" · ")}` : ""}`;
 			})
 			.join("\n");
-		const hidden = records.length - Math.min(records.length, MAX_TABLE_ROWS);
+		const hidden = view.total - shown.length;
 		const listMd = list + (hidden > 0 ? `\n\n_… ${hidden} more rows not shown_` : "");
+		const plain = records.map((cells) => cells.map((cell) => cell.text));
 		parts.push(new Spacer(1));
-		parts.push(fittedTable(header, records.map((r) => r.cells), toMarkdown, new Markdown(listMd, 0, 0, mdTheme), mdTheme));
+		parts.push(fittedTable(header, plain, toMarkdown, new Markdown(listMd, 0, 0, mdTheme), mdTheme, view.total));
 	}
 	return new VStack(parts);
 }
@@ -699,8 +806,14 @@ const CONTENT_BUILDERS: Record<
 		// lines, so logs and .txt never get markdown treatment.
 		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(expandEmbeds(frontmatterToTable(data.text, data.wiki), data.wiki), data.baseDir, data.wiki, theme);
 		if (/\.(csv|tsv)$/i.test(data.label)) return delimitedComponent(data.text, data.label, mdTheme);
-		// A base without query results (no CLI, not in a vault) shows its YAML definition.
-		if (/\.base$/i.test(data.label)) return data.base ? baseComponent(data.base, mdTheme) : codeComponent(data.text, "yaml", mdTheme);
+		// A base without query results (no Obsidian extension, not in a vault) shows its YAML
+		// definition; one whose query failed shows the error above it.
+		if (/\.base$/i.test(data.label)) {
+			if (data.base?.views) return baseComponent(data.base.views, data.base.vault, mdTheme);
+			const yaml = codeComponent(data.text, "yaml", mdTheme);
+			if (!data.base?.error) return yaml;
+			return new VStack([new Text(theme.fg("error", `⚠ base query failed: ${data.base.error}`), 0, 0), new Spacer(1), yaml]);
+		}
 		return codeComponent(data.text, getLanguageFromPath(data.label), mdTheme);
 	}
 };
@@ -766,159 +879,50 @@ async function presentImage(toolCtx: PresentContext, buf: Buffer, mime: string) 
 	);
 }
 
-/** Run the Obsidian CLI; undefined when it's missing, fails, or reports an error. */
-async function obsidianCli(args: string[]): Promise<string | undefined> {
-	try {
-		const { stdout } = await execFileAsync("obsidian", args, { timeout: OBSIDIAN_CLI_TIMEOUT_MS, windowsHide: true });
-		// The CLI reports errors on stdout with a zero exit code.
-		return /^Error:/m.test(stdout) ? undefined : stdout;
-	} catch {
-		return undefined;
-	}
+/** What an Obsidian extension answers on RENDER_CONTEXT_CHANNEL (pi-obsidian-codemode's render_context). */
+interface RenderContext {
+	vault: string;
+	/** The presented file, vault-relative. */
+	path: string;
+	links: Record<string, string | null>;
+	embeds: NonNullable<WikiContext["embeds"]>;
+	blocks: QueryBlockResult[];
+	base?: { views?: BaseView[]; error?: string };
 }
 
-let vaultsPromise: Promise<Array<{ name: string; root: string }>> | undefined;
-
-/** Vaults the Obsidian CLI knows, read once per process. */
-function obsidianVaults(): Promise<Array<{ name: string; root: string }>> {
-	vaultsPromise ??= obsidianCli(["vaults", "verbose"]).then((out) =>
-		(out ?? "")
-			.split(/\r?\n/)
-			.map((line) => line.split("\t"))
-			.filter((cols) => cols.length === 2 && cols[0] && cols[1])
-			.map(([name, root]) => ({ name: name!, root: resolve(root!) }))
-	);
-	return vaultsPromise;
-}
-
-/** Vault-relative path (forward slashes) when `file` is inside `root`. */
-function vaultRelative(root: string, file: string): string | undefined {
-	const rel = relative(root, file);
-	return rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel.split(sep).join("/") : undefined;
-}
+/** Text that only renders differently with Obsidian's help: [[links]], embeds, or query blocks. */
+const NEEDS_OBSIDIAN_RE = /\[\[|^[ \t>]*(?:`{3,}|~{3,})[ \t]*(?:dataview|base)[ \t]*$/im;
 
 /**
- * Resolve the file's [[wikilinks]] with Obsidian's own resolver, through the
- * Obsidian CLI, so they match what Obsidian opens. Undefined when the file has
- * no wikilinks, isn't in a known vault, or the CLI is unavailable.
+ * Ask an Obsidian extension listening on pi.events for the file's render
+ * context. The listener responds synchronously with a promise, so when none is
+ * installed this resolves to undefined right away. A rejection (file outside a
+ * vault, vault not open, Obsidian not running) also gives undefined: the file
+ * then renders without Obsidian data.
  */
-/** The known vault containing `file` (the most specific when nested), with the file's vault-relative path. */
-async function findVault(file: string): Promise<{ name: string; root: string; self: string } | undefined> {
-	return (await obsidianVaults())
-		.map((v) => ({ ...v, self: vaultRelative(v.root, file)! }))
-		.filter((v) => v.self)
-		.sort((a, b) => b.root.length - a.root.length)[0];
-}
-
-/**
- * Query every view of a .base file through the Obsidian CLI. View names come
- * from the file itself (`base:views` only reads the active file). Undefined
- * when the file isn't in a known vault or no query succeeds.
- */
-async function queryBase(text: string, file: string): Promise<BaseResult | undefined> {
-	const vault = await findVault(file);
-	if (!vault) return undefined;
-	let views: Array<{ name?: string }> = [{}];
-	try {
-		// parseFrontmatter is the YAML parser on hand; a bare .base is wrapped to look like frontmatter.
-		const declared = parseFrontmatter<{ views?: unknown }>(`---\n${text}\n---\n`).frontmatter.views;
-		if (Array.isArray(declared) && declared.length > 0) {
-			views = declared.map((v) => ({ name: typeof v?.name === "string" ? v.name : undefined }));
+function requestRenderContext(pi: ExtensionAPI, file: string): Promise<RenderContext | undefined> {
+	let pending: Promise<RenderContext> | undefined;
+	pi.events.emit(RENDER_CONTEXT_CHANNEL, {
+		file,
+		embedDepth: MAX_EMBED_DEPTH,
+		maxRows: MAX_TABLE_ROWS,
+		respond: (result: Promise<RenderContext>) => {
+			pending = result;
 		}
-	} catch {
-		// Unparseable YAML: query the default view and let Obsidian report problems.
-	}
-	const results = await Promise.all(
-		views.map(async (view) => {
-			const viewArg = view.name ? [`view=${view.name}`] : [];
-			const out = await obsidianCli([`vault=${vault.name}`, "base:query", `path=${vault.self}`, ...viewArg, "format=json"]);
-			try {
-				const rows = JSON.parse(out ?? "");
-				return { name: view.name, rows: Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : null };
-			} catch {
-				return { name: view.name, rows: null };
-			}
-		})
-	);
-	if (!results.some((view) => view.rows)) return undefined;
-	// Link properties come back as "[[Note]]" strings; resolve them so cells can link.
-	const cellText = results
-		.flatMap((view) => (view.rows ?? []).slice(0, MAX_TABLE_ROWS))
-		.flatMap((row) => Object.values(row).map(frontmatterText))
-		.filter((value) => value.includes("[["))
-		.join("\n");
-	const wiki = await resolveWikilinks(cellText, file, true);
-	return { vault: vault.name, views: results, wiki };
+	});
+	return pending ? pending.catch(() => undefined) : Promise.resolve(undefined);
 }
 
-/**
- * Resolve wikilinks for `file`: its own content as Obsidian reads it, or with
- * `scanOnly`, just the given text (links only, no embeds; e.g. base cells).
- */
-async function resolveWikilinks(text: string, file: string, scanOnly = false): Promise<WikiContext | undefined> {
-	if (![...text.matchAll(CODE_OR_WIKILINK_RE)].some((match) => match[1] !== undefined)) return undefined;
-	const vault = await findVault(file);
-	if (!vault) return undefined;
-	const args = [JSON.stringify(vault.self), scanOnly ? 0 : MAX_EMBED_DEPTH, ...(scanOnly ? [JSON.stringify(text)] : [])];
-	const code = `(${collectWikilinks.toString()})(${args.join(", ")})`;
-	const out = await obsidianCli([`vault=${vault.name}`, "eval", `code=${code}`]);
-	try {
-		const { links, embeds } = JSON.parse(out!.replace(/^\s*=>\s*/, "")) as Pick<WikiContext, "links" | "embeds">;
-		return { vault: vault.name, root: vault.root, self: vault.self!, links, embeds };
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * Runs inside Obsidian (sent as source through `obsidian eval`), so it must be
- * self-contained. Starting from the presented note, resolves every wikilink
- * with Obsidian's resolver and reads each note embed's content (whole note
- * without frontmatter, a heading's section, or a ^block), following embeds
- * inside embeds up to `maxDepth` levels. Keys are the link text as written.
- */
-async function collectWikilinks(self: string, maxDepth: number, text?: string): Promise<string> {
-	// The Obsidian app global only exists where this runs.
-	const app = (globalThis as any).app;
-	const re = /```[\s\S]*?(?:```|$)|`[^`\n]+`|(!?)\[\[([^[\]\n]+?)\]\]/g;
-	const links: Record<string, string | null> = {};
-	const embeds: Record<string, { path: string; text: string }> = {};
-	const parse = (inner: string) => {
-		const target = /^(.*?)(?:\\?\|.*)?$/.exec(inner)?.[1] ?? "";
-		const hash = target.indexOf("#");
-		return { path: (hash < 0 ? target : target.slice(0, hash)).trim(), sub: hash < 0 ? "" : target.slice(hash + 1).trim() };
-	};
-	const section = (text: string, cache: any, sub: string): string | null => {
-		if (sub.startsWith("^")) {
-			const block = cache?.blocks?.[sub.slice(1).toLowerCase()];
-			if (!block) return null;
-			return text.slice(block.position.start.offset, block.position.end.offset).replace(/\s*\^[\w-]+\s*$/, "");
-		}
-		if (!sub) return text.slice(cache?.frontmatterPosition?.end.offset ?? 0);
-		const want = sub.split("#").pop()!.trim().toLowerCase();
-		const headings: any[] = cache?.headings ?? [];
-		const i = headings.findIndex((h) => h.heading.trim().toLowerCase() === want);
-		if (i < 0) return null;
-		const next = headings.slice(i + 1).find((h) => h.level <= headings[i].level);
-		return text.slice(headings[i].position.start.offset, next ? next.position.start.offset : text.length);
-	};
-	const visit = async (file: any, text: string, depth: number) => {
-		for (const match of text.matchAll(re)) {
-			const inner = match[2];
-			if (inner === undefined) continue;
-			const { path, sub } = parse(inner);
-			const dest = path ? app.metadataCache.getFirstLinkpathDest(path, file.path) : file;
-			if (path) links[path] = dest ? dest.path : null;
-			if (!match[1] || !dest || dest.extension !== "md" || depth >= maxDepth || inner in embeds) continue;
-			const body = section(await app.vault.cachedRead(dest), app.metadataCache.getFileCache(dest), sub);
-			if (body === null) continue;
-			embeds[inner] = { path: dest.path, text: body.trim() };
-			await visit(dest, body, depth + 1);
-		}
-	};
-	const root = app.vault.getAbstractFileByPath(self);
-	if (root) await visit(root, text ?? (await app.vault.cachedRead(root)), 0);
-	return JSON.stringify({ links, embeds });
+/** Entry data for a presented note or base from its render context. */
+async function obsidianData(pi: ExtensionAPI, file: string, text: string): Promise<Pick<PresentEntryData, "wiki" | "base">> {
+	const isBase = /\.base$/i.test(file);
+	if (!isBase && !(/\.mdx?$/i.test(file) && NEEDS_OBSIDIAN_RE.test(text))) return {};
+	const ctx = await requestRenderContext(pi, file);
+	if (!ctx) return {};
+	if (isBase) return { base: { vault: ctx.vault, ...ctx.base } };
+	// The vault root is the file's directory, one level up per folder in its vault path.
+	const root = resolve(dirname(file), ...ctx.path.split("/").slice(1).map(() => ".."));
+	return { wiki: { vault: ctx.vault, root, self: ctx.path, links: ctx.links, embeds: ctx.embeds, blocks: ctx.blocks } };
 }
 
 async function presentText(toolCtx: PresentContext, buf: Buffer) {
@@ -927,9 +931,8 @@ async function presentText(toolCtx: PresentContext, buf: Buffer) {
 	const local = !HTTP_RE.test(ref);
 	// Resolve relative image citations against the presented file's directory.
 	const baseDir = local ? dirname(ref) : undefined;
-	const wiki = local && /\.mdx?$/i.test(ref) ? await resolveWikilinks(text, ref) : undefined;
-	const base = local && /\.base$/i.test(ref) ? await queryBase(text, ref) : undefined;
-	pi.appendEntry<PresentEntryData>(ENTRY_TYPE, { kind: "text", label: ref, title: params.title, text, baseDir, wiki, base });
+	const obsidian = local ? await obsidianData(pi, ref, text) : {};
+	pi.appendEntry<PresentEntryData>(ENTRY_TYPE, { kind: "text", label: ref, title: params.title, text, baseDir, ...obsidian });
 	return toolResult(
 		`Rendered text from ${ref} (${buf.length} bytes) inline in the transcript. Content was not added to the conversation context.`,
 		{ label: ref, kind: "text" }

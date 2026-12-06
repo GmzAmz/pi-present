@@ -36,16 +36,23 @@ open the source.
 CSV and TSV files render as tables, first row as the header (up to 100 rows).
 If the terminal is too narrow for the columns, the raw text is shown instead.
 
-Obsidian wikilinks (`[[Note]]`, `[[Note#Heading|alias]]`, `![[pic.png]]`) in a
-presented note are resolved through the Obsidian CLI when the note is in one
-of its vaults: links become clickable `obsidian://` links, image embeds render
-inline, and note embeds (`![[Note#Heading]]`) show the embedded note or
-section in a box. This needs the `obsidian` command on `PATH` and the
-Obsidian app running; otherwise wikilinks stay as written.
+Notes in an Obsidian vault render the way Obsidian shows them when an
+Obsidian extension answers present's render-context request on `pi.events`
+(channel `obsidian-codemode:render-context`, answered by pi-obsidian-codemode,
+whose README documents the request). present doesn't talk to Obsidian
+itself. With that extension installed and the vault open in Obsidian:
 
-Presenting an Obsidian `.base` file shows each of its views as a table of
-query results (through the same CLI), with notes linked; without the CLI it
-shows the base's YAML.
+- Wikilinks (`[[Note]]`, `[[Note#Heading|alias]]`) become clickable
+  `obsidian://` links, image embeds (`![[pic.png]]`) render inline, and note
+  embeds (`![[Note#Heading]]`) show the embedded note or section in a box.
+- ` ```dataview ` blocks show their results, and ` ```base ` blocks and
+  base embeds (`![[Tasks.base]]`) show their views as tables, evaluated with
+  the note as `this`.
+- Presenting a `.base` file shows each of its views as a table, with notes
+  linked.
+
+Without it, or outside a vault, wikilinks and query blocks stay as written and
+a `.base` file shows its YAML.
 
 Obsidian callouts in a presented note render as boxes titled with an icon
 and the callout title, colored by type; nested callouts and embedded notes
