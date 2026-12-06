@@ -17,7 +17,7 @@
  * shows the title as alt text, <img>-style.
  */
 
-import { convertToPng, getLanguageFromPath, getMarkdownTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { convertToPng, getLanguageFromPath, getMarkdownTheme, parseFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, getCapabilities, Image, Markdown, Text, VStack } from "@earendil-works/pi-tui";
 import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -209,6 +209,39 @@ function imageComponent(spec: { base64: string; mime: string; filename: string }
 	return image;
 }
 
+/** Render one frontmatter value as single-line table-cell text. */
+function frontmatterCell(value: unknown): string {
+	let text: string;
+	if (value === null || value === undefined) text = "";
+	else if (value instanceof Date) text = value.toISOString();
+	else if (Array.isArray(value) && value.every((v) => v === null || typeof v !== "object")) text = value.join(", ");
+	else if (typeof value === "object") text = JSON.stringify(value);
+	else text = String(value);
+	// A cell is one line, and an unescaped pipe would split it.
+	return text.replace(/\s*\n\s*/g, " ").replace(/\|/g, "\\|");
+}
+
+/**
+ * Replace a leading YAML frontmatter block with a Key | Value markdown table.
+ * Text without frontmatter, or whose frontmatter isn't a valid YAML mapping,
+ * is returned unchanged.
+ */
+function frontmatterToTable(text: string): string {
+	if (!/^﻿?---\r?\n/.test(text)) return text;
+	let parsed: ReturnType<typeof parseFrontmatter>;
+	try {
+		parsed = parseFrontmatter(text);
+	} catch {
+		return text;
+	}
+	const { frontmatter, body } = parsed;
+	if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) return text;
+	const entries = Object.entries(frontmatter);
+	if (entries.length === 0) return body;
+	const rows = entries.map(([key, value]) => `| ${frontmatterCell(key)} | ${frontmatterCell(value)} |`);
+	return ["| Key | Value |", "| --- | --- |", ...rows, "", body].join("\n");
+}
+
 /** Compose markdown segments and image components; unresolvable citations stay literal. */
 function composeMarkdown(text: string, baseDir: string | undefined, theme: RenderTheme): Component {
 	const mdTheme = getMarkdownTheme();
@@ -243,7 +276,7 @@ const CONTENT_BUILDERS: Record<
 		const mdTheme = getMarkdownTheme();
 		// Markdown files render as markdown; everything else as plain/highlighted
 		// lines, so logs and .txt never get markdown treatment.
-		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(data.text, data.baseDir, theme);
+		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(frontmatterToTable(data.text), data.baseDir, theme);
 		return codeComponent(data.text, getLanguageFromPath(data.label), mdTheme);
 	}
 };

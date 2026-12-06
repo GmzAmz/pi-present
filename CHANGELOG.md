@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Presented markdown with a leading YAML frontmatter block renders the
+  frontmatter as a Key | Value table above the body. Lists of scalars are
+  joined with commas, nested values shown as inline JSON. Frontmatter that
+  isn't a valid YAML mapping is left as-is.
+
 ## 0.3.0 - 2026-12-06
 
 - `present` tool: pulls a file or URL (`uri` param), sniffs the mime type, and

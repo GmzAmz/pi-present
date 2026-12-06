@@ -26,6 +26,9 @@ Two surfaces, one purpose:
    resolve against the presented file's directory. Citations in normal
    messages stay as alt text.
 
+YAML frontmatter at the top of a presented markdown file is shown as a
+Key | Value table instead of raw `---` lines.
+
 When rendering isn't possible — a terminal without graphics support, a
 failed pull, text larger than 200 KB — the tool falls back to a clickable
 `file://` / `https://` URI (OSC 8 hyperlink) you can open yourself.
