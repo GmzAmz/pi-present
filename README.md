@@ -33,6 +33,9 @@ Each presented item starts with its filename as a heading, linked (OSC 8) to
 the file or URL, so in terminals that support hyperlinks you can click it to
 open the source.
 
+CSV and TSV files render as tables, first row as the header (up to 100 rows).
+If the terminal is too narrow for the columns, the raw text is shown instead.
+
 When rendering isn't possible — a terminal without graphics support, a
 failed pull, text larger than 200 KB — the tool falls back to a clickable
 `file://` / `https://` URI (OSC 8 hyperlink) you can open yourself.

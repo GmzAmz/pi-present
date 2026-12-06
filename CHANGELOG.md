@@ -9,6 +9,13 @@
 - Presented content gets a bold filename heading (a URL's last path segment,
   or its host), OSC 8-linked to the file or URL so terminals with hyperlink
   support can open it with a click. Fallback alt text is linked the same way.
+- CSV and TSV files render as tables (first row as header). The delimiter is
+  sniffed (comma, semicolon or tab); quoted fields, embedded newlines, CRLF
+  and a BOM are handled, and short rows are padded. Shows the first 100 rows.
+  When the terminal is too narrow for every column to fit its longest word,
+  the raw text is shown instead of a table that breaks words mid-cell.
+- Frontmatter and CSV cells are escaped so values show literally instead of
+  turning into emphasis, links or math.
 
 ## 0.3.0 - 2026-12-06
 

@@ -18,7 +18,7 @@
  */
 
 import { convertToPng, getLanguageFromPath, getMarkdownTheme, parseFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Box, type Component, getCapabilities, Image, Markdown, Spacer, Text, VStack } from "@earendil-works/pi-tui";
+import { Box, type Component, getCapabilities, Image, Markdown, Spacer, Text, VStack, visibleWidth } from "@earendil-works/pi-tui";
 import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -29,6 +29,8 @@ import { Type } from "typebox";
 const ENTRY_TYPE = "present";
 const MAX_TEXT_BYTES = 200_000;
 const MAX_PULL_BYTES = 20_000_000;
+/** Data rows shown for CSV/TSV; each row takes at least two terminal lines. */
+const MAX_TABLE_ROWS = 100;
 const IMAGE_WIDTH_RATIO = 0.75;
 const CITATION_CACHE_LIMIT = 8;
 const IMAGE_CACHE_LIMIT = 8;
@@ -228,16 +230,28 @@ function imageComponent(spec: { base64: string; mime: string; filename: string }
 	return image;
 }
 
-/** Render one frontmatter value as single-line table-cell text. */
-function frontmatterCell(value: unknown): string {
-	let text: string;
-	if (value === null || value === undefined) text = "";
-	else if (value instanceof Date) text = value.toISOString();
-	else if (Array.isArray(value) && value.every((v) => v === null || typeof v !== "object")) text = value.join(", ");
-	else if (typeof value === "object") text = JSON.stringify(value);
-	else text = String(value);
-	// A cell is one line, and an unescaped pipe would split it.
-	return text.replace(/\s*\n\s*/g, " ").replace(/\|/g, "\\|");
+/**
+ * Make text safe as one markdown table cell: a cell is one line, an unescaped
+ * pipe would split it, and data shouldn't turn into emphasis, links or math.
+ * `[` stays bare: pi reads `\[ … \]` as display math. Escaping `]` alone is
+ * enough to stop `[text](url)` from becoming a link.
+ */
+function tableCell(text: string): string {
+	return text.replace(/\s*\r?\n\s*/g, " ").replace(/[\\`*_\]<>|~$#]/g, "\\$&");
+}
+
+function markdownTable(header: string[], rows: string[][]): string {
+	const line = (cells: string[]) => `| ${cells.map(tableCell).join(" | ")} |`;
+	return [line(header), `|${" --- |".repeat(header.length)}`, ...rows.map(line)].join("\n");
+}
+
+/** Flatten one frontmatter value to display text. */
+function frontmatterText(value: unknown): string {
+	if (value === null || value === undefined) return "";
+	if (value instanceof Date) return value.toISOString();
+	if (Array.isArray(value) && value.every((v) => v === null || typeof v !== "object")) return value.join(", ");
+	if (typeof value === "object") return JSON.stringify(value);
+	return String(value);
 }
 
 /**
@@ -246,7 +260,7 @@ function frontmatterCell(value: unknown): string {
  * is returned unchanged.
  */
 function frontmatterToTable(text: string): string {
-	if (!/^﻿?---\r?\n/.test(text)) return text;
+	if (!/^\uFEFF?---\r?\n/.test(text)) return text;
 	let parsed: ReturnType<typeof parseFrontmatter>;
 	try {
 		parsed = parseFrontmatter(text);
@@ -257,8 +271,8 @@ function frontmatterToTable(text: string): string {
 	if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) return text;
 	const entries = Object.entries(frontmatter);
 	if (entries.length === 0) return body;
-	const rows = entries.map(([key, value]) => `| ${frontmatterCell(key)} | ${frontmatterCell(value)} |`);
-	return ["| Key | Value |", "| --- | --- |", ...rows, "", body].join("\n");
+	const table = markdownTable(["Key", "Value"], entries.map(([key, value]) => [key, frontmatterText(value)]));
+	return `${table}\n\n${body}`;
 }
 
 /** Compose markdown segments and image components; unresolvable citations stay literal. */
@@ -270,6 +284,81 @@ function composeMarkdown(text: string, baseDir: string | undefined, theme: Rende
 			: new Markdown(segment.text, 0, 0, mdTheme)
 	);
 	return components.length === 1 ? components[0]! : new VStack(components);
+}
+
+/** Parse delimited text (RFC 4180: quoted fields, "" escapes, newlines inside quotes, CRLF). */
+function parseDelimited(text: string, delimiter: string): string[][] {
+	const records: string[][] = [];
+	let record: string[] = [];
+	let field = "";
+	let quoted = false;
+	const src = text.replace(/^\uFEFF/, "");
+	const endRecord = () => {
+		record.push(field);
+		// Blank lines carry no data.
+		if (record.length > 1 || record[0] !== "") records.push(record);
+		record = [];
+		field = "";
+	};
+	for (let i = 0; i < src.length; i++) {
+		const ch = src[i];
+		if (quoted) {
+			if (ch !== '"') field += ch;
+			else if (src[i + 1] === '"') (field += '"'), i++;
+			else quoted = false;
+		} else if (ch === '"' && field === "") quoted = true;
+		else if (ch === delimiter) record.push(field), (field = "");
+		else if (ch === "\n") endRecord();
+		else if (ch !== "\r" || src[i + 1] !== "\n") field += ch;
+	}
+	if (field !== "" || record.length > 0) endRecord();
+	return records;
+}
+
+/** .tsv is tab-separated; otherwise pick whichever of , ; tab the first line uses most. */
+function sniffDelimiter(text: string, label: string): string {
+	if (/\.tsv$/i.test(label)) return "\t";
+	const firstLine = text.slice(0, text.indexOf("\n") >>> 0);
+	const counts = [",", ";", "\t"].map((d) => [d, firstLine.split(d).length - 1] as const);
+	const [best, count] = counts.reduce((a, b) => (b[1] > a[1] ? b : a));
+	return count > 0 ? best : ",";
+}
+
+/** Matches pi-tui's table renderer: words longer than this get broken anyway. */
+const MAX_UNBROKEN_WORD = 30;
+
+/**
+ * CSV/TSV renders as a markdown table: first row is the header, short rows are
+ * padded. The layout is picked per render width: when the columns can't all
+ * fit their longest word, the table would break words mid-cell, so the raw
+ * text is shown instead.
+ */
+function delimitedComponent(text: string, label: string, mdTheme: ReturnType<typeof getMarkdownTheme>): Component {
+	const records = parseDelimited(text, sniffDelimiter(text, label));
+	if (records.length === 0) return new Markdown("_(empty)_", 0, 0, mdTheme);
+	const columns = Math.max(...records.map((r) => r.length));
+	const [header, ...rows] = records.map((r) => [...r, ...Array<string>(columns - r.length).fill("")]);
+	const shown = rows.slice(0, MAX_TABLE_ROWS);
+	const hidden = rows.length - shown.length;
+	const table = new Markdown(
+		markdownTable(header!, shown) + (hidden > 0 ? `\n\n_… ${hidden} more rows not shown_` : ""),
+		0,
+		0,
+		mdTheme
+	);
+	// Narrowest unbroken layout: each column as wide as its longest word, plus "│ " … " │" borders.
+	const longestWord = (cell: string) =>
+		Math.max(0, ...cell.split(/\s+/).map((word) => Math.min(visibleWidth(word), MAX_UNBROKEN_WORD)));
+	const minWidth =
+		3 * columns + 1 + header!.reduce((sum, _, i) => sum + Math.max(1, ...[header!, ...shown].map((r) => longestWord(r[i]!))), 0);
+	const raw = new Text(text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trimEnd(), 0, 0);
+	return {
+		render: (width) => (width >= minWidth ? table : raw).render(width),
+		invalidate: () => {
+			table.invalidate();
+			raw.invalidate();
+		}
+	};
 }
 
 /** Code files render as highlighted lines; no fence border, the user wants the content. */
@@ -296,6 +385,7 @@ const CONTENT_BUILDERS: Record<
 		// Markdown files render as markdown; everything else as plain/highlighted
 		// lines, so logs and .txt never get markdown treatment.
 		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(frontmatterToTable(data.text), data.baseDir, theme);
+		if (/\.(csv|tsv)$/i.test(data.label)) return delimitedComponent(data.text, data.label, mdTheme);
 		return codeComponent(data.text, getLanguageFromPath(data.label), mdTheme);
 	}
 };
