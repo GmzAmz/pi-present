@@ -37,10 +37,11 @@ CSV and TSV files render as tables, first row as the header (up to 100 rows).
 If the terminal is too narrow for the columns, the raw text is shown instead.
 
 Obsidian wikilinks (`[[Note]]`, `[[Note#Heading|alias]]`, `![[pic.png]]`) in a
-presented note are resolved through the Obsidian CLI
-when the note is in one of its vaults: links become clickable `obsidian://`
-links and image embeds render inline. This needs the `obsidian` command on
-`PATH` and the Obsidian app running; otherwise wikilinks stay as written.
+presented note are resolved through the Obsidian CLI when the note is in one
+of its vaults: links become clickable `obsidian://` links, image embeds render
+inline, and note embeds (`![[Note#Heading]]`) show the embedded note or
+section as a nested quote. This needs the `obsidian` command on `PATH` and the
+Obsidian app running; otherwise wikilinks stay as written.
 
 When rendering isn't possible — a terminal without graphics support, a
 failed pull, text larger than 200 KB — the tool falls back to a clickable

@@ -20,8 +20,12 @@
   Obsidian CLI knows, `[[links]]` are resolved with Obsidian's own resolver
   (one CLI call per present) and rendered as clickable `obsidian://` links,
   labelled by alias or as "Note > Heading". Unresolved links show as plain
-  text, image embeds (`![[pic.png]]`) render as images, other embeds as
-  links, and frontmatter values are linked too. Code is left alone. Without
+  text, image embeds (`![[pic.png]]`) render as images, and note embeds
+  (`![[Note]]`, `![[Note#Heading]]`, `![[Note#^block]]`) are embedded: the
+  note, section or block is read in the same CLI call and shown as a nested
+  quote titled with a link to it, up to 3 levels of embeds inside embeds.
+  Other embeds (bases, canvases) render as links. Frontmatter values are
+  linked too. Code is left alone. Without
   the CLI, or outside a vault, wikilinks stay as written.
 
 ## 0.3.0 - 2026-12-06

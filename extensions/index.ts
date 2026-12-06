@@ -41,6 +41,8 @@ const THEME_FG_TOKEN = "toolOutput";
 const THEME_HEADING_TOKEN = "mdHeading";
 const HTTP_RE = /^https?:\/\//i;
 const OBSIDIAN_CLI_TIMEOUT_MS = 5_000;
+/** How many levels of ![[note]] inside embedded notes get expanded. */
+const MAX_EMBED_DEPTH = 3;
 const execFileAsync = promisify(execFile);
 
 /** Magic-byte signatures, checked in order; no dependencies, extension never trusted. */
@@ -88,6 +90,8 @@ interface WikiContext {
 	self: string;
 	/** Link path as written → vault-relative file path, or null when unresolved. */
 	links: Record<string, string | null>;
+	/** Note embed text as written (inside ![[ ]]) → embedded note path and content. */
+	embeds?: Record<string, { path: string; text: string }>;
 }
 
 interface PresentContext {
@@ -343,6 +347,36 @@ function linkifyWikilinks(text: string, wiki: WikiContext | undefined, escapeTex
 	return out + escapeText(text.slice(last));
 }
 
+/**
+ * Replace each resolved ![[note]] embed (outside code) with the note's content
+ * as a nested blockquote titled by a [[link]] to it, the way Obsidian shows an
+ * embedded note in a framed box. Embeds inside embeds expand too, up to the
+ * depth that was collected. Works inside callouts and quotes: continuation
+ * lines repeat the embed line's quote markers.
+ */
+function expandEmbeds(text: string, wiki: WikiContext | undefined, depth = 0): string {
+	if (!wiki?.embeds || depth > MAX_EMBED_DEPTH) return text;
+	return text.replace(CODE_OR_WIKILINK_RE, (match: string, inner: string | undefined, offset: number) => {
+		const embed = inner !== undefined && match.startsWith("!") ? wiki.embeds![inner] : undefined;
+		if (!embed) return match;
+		const lineStart = text.lastIndexOf("\n", offset - 1) + 1;
+		const before = text.slice(lineStart, offset);
+		const quote = "> ".repeat(before.match(/^[ \t]*(?:>[ \t]?)*/)![0].split(">").length - 1);
+		const prefix = `${quote}> `;
+		const body = expandEmbeds(embed.text, wiki, depth + 1)
+			.split("\n")
+			.map((line) => (line ? prefix + line : prefix.trimEnd()));
+		// Mid-line embeds start a new line. A bare quote line after the body closes
+		// the nested quote, so following lines aren't pulled into it as lazy
+		// continuation; text after the embed then goes on its own line.
+		const lead = before.trim() === quote.trim() ? "" : `\n${quote}`;
+		const rest = text[offset + match.length];
+		const close = `\n${quote.trimEnd()}`;
+		const trail = rest === undefined || rest === "\n" || rest === "\r" ? close : `${close}\n${quote}`;
+		return `${lead}> [[${inner}]]\n${prefix.trimEnd()}\n${body.join("\n")}${trail}`;
+	});
+}
+
 /** Compose markdown segments and image components; unresolvable citations stay literal. */
 function composeMarkdown(text: string, baseDir: string | undefined, wiki: WikiContext | undefined, theme: RenderTheme): Component {
 	const mdTheme = getMarkdownTheme();
@@ -452,7 +486,7 @@ const CONTENT_BUILDERS: Record<
 		const mdTheme = getMarkdownTheme();
 		// Markdown files render as markdown; everything else as plain/highlighted
 		// lines, so logs and .txt never get markdown treatment.
-		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(frontmatterToTable(data.text, data.wiki), data.baseDir, data.wiki, theme);
+		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(expandEmbeds(frontmatterToTable(data.text, data.wiki), data.wiki), data.baseDir, data.wiki, theme);
 		if (/\.(csv|tsv)$/i.test(data.label)) return delimitedComponent(data.text, data.label, mdTheme);
 		return codeComponent(data.text, getLanguageFromPath(data.label), mdTheme);
 	}
@@ -556,26 +590,72 @@ function vaultRelative(root: string, file: string): string | undefined {
  * no wikilinks, isn't in a known vault, or the CLI is unavailable.
  */
 async function resolveWikilinks(text: string, file: string): Promise<WikiContext | undefined> {
-	const paths = new Set<string>();
-	for (const match of text.matchAll(CODE_OR_WIKILINK_RE)) {
-		if (match[1] !== undefined) paths.add(parseWikilink(match[1]).path);
-	}
-	paths.delete("");
-	if (paths.size === 0) return undefined;
+	if (![...text.matchAll(CODE_OR_WIKILINK_RE)].some((match) => match[1] !== undefined)) return undefined;
 	// The most specific vault wins when vaults are nested.
 	const vault = (await obsidianVaults())
 		.map((v) => ({ ...v, self: vaultRelative(v.root, file) }))
 		.filter((v) => v.self)
 		.sort((a, b) => b.root.length - a.root.length)[0];
 	if (!vault) return undefined;
-	const code = `JSON.stringify(Object.fromEntries(${JSON.stringify([...paths])}.map((p) => [p, app.metadataCache.getFirstLinkpathDest(p, ${JSON.stringify(vault.self)})?.path ?? null])))`;
+	const code = `(${collectWikilinks.toString()})(${JSON.stringify(vault.self)}, ${MAX_EMBED_DEPTH})`;
 	const out = await obsidianCli([`vault=${vault.name}`, "eval", `code=${code}`]);
 	try {
-		const links = JSON.parse(out!.replace(/^\s*=>\s*/, "")) as Record<string, string | null>;
-		return { vault: vault.name, root: vault.root, self: vault.self!, links };
+		const { links, embeds } = JSON.parse(out!.replace(/^\s*=>\s*/, "")) as Pick<WikiContext, "links" | "embeds">;
+		return { vault: vault.name, root: vault.root, self: vault.self!, links, embeds };
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * Runs inside Obsidian (sent as source through `obsidian eval`), so it must be
+ * self-contained. Starting from the presented note, resolves every wikilink
+ * with Obsidian's resolver and reads each note embed's content (whole note
+ * without frontmatter, a heading's section, or a ^block), following embeds
+ * inside embeds up to `maxDepth` levels. Keys are the link text as written.
+ */
+async function collectWikilinks(self: string, maxDepth: number): Promise<string> {
+	// The Obsidian app global only exists where this runs.
+	const app = (globalThis as any).app;
+	const re = /```[\s\S]*?(?:```|$)|`[^`\n]+`|(!?)\[\[([^[\]\n]+?)\]\]/g;
+	const links: Record<string, string | null> = {};
+	const embeds: Record<string, { path: string; text: string }> = {};
+	const parse = (inner: string) => {
+		const target = /^(.*?)(?:\\?\|.*)?$/.exec(inner)?.[1] ?? "";
+		const hash = target.indexOf("#");
+		return { path: (hash < 0 ? target : target.slice(0, hash)).trim(), sub: hash < 0 ? "" : target.slice(hash + 1).trim() };
+	};
+	const section = (text: string, cache: any, sub: string): string | null => {
+		if (sub.startsWith("^")) {
+			const block = cache?.blocks?.[sub.slice(1).toLowerCase()];
+			if (!block) return null;
+			return text.slice(block.position.start.offset, block.position.end.offset).replace(/\s*\^[\w-]+\s*$/, "");
+		}
+		if (!sub) return text.slice(cache?.frontmatterPosition?.end.offset ?? 0);
+		const want = sub.split("#").pop()!.trim().toLowerCase();
+		const headings: any[] = cache?.headings ?? [];
+		const i = headings.findIndex((h) => h.heading.trim().toLowerCase() === want);
+		if (i < 0) return null;
+		const next = headings.slice(i + 1).find((h) => h.level <= headings[i].level);
+		return text.slice(headings[i].position.start.offset, next ? next.position.start.offset : text.length);
+	};
+	const visit = async (file: any, text: string, depth: number) => {
+		for (const match of text.matchAll(re)) {
+			const inner = match[2];
+			if (inner === undefined) continue;
+			const { path, sub } = parse(inner);
+			const dest = path ? app.metadataCache.getFirstLinkpathDest(path, file.path) : file;
+			if (path) links[path] = dest ? dest.path : null;
+			if (!match[1] || !dest || dest.extension !== "md" || depth >= maxDepth || inner in embeds) continue;
+			const body = section(await app.vault.cachedRead(dest), app.metadataCache.getFileCache(dest), sub);
+			if (body === null) continue;
+			embeds[inner] = { path: dest.path, text: body.trim() };
+			await visit(dest, body, depth + 1);
+		}
+	};
+	const root = app.vault.getAbstractFileByPath(self);
+	if (root) await visit(root, await app.vault.cachedRead(root), 0);
+	return JSON.stringify({ links, embeds });
 }
 
 async function presentText(toolCtx: PresentContext, buf: Buffer) {
