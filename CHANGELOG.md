@@ -46,7 +46,12 @@
   by side on two shades of the message background, `(key:: value)` as the
   value alone, like Dataview's reading view. Date values are formatted as
   Dataview shows them: the vault's `defaultDateFormat` or
-  `defaultDateTimeFormat`, in local time. Only when Dataview is on and set to
+  `defaultDateTimeFormat`, in local time.
+- Obsidian tags: in a vault, `#tags` in the text, the `tags` frontmatter
+  property and base tag columns render like Obsidian's default tag style,
+  accent-colored on a faint accent tint, one pill per tag (nested tags
+  included). In terminals with hyperlinks each opens Obsidian's search for
+  `tag:#name`. Number-only `#123` isn't a tag, and code is left alone. Only when Dataview is on and set to
   prettify inline fields.
 - Obsidian callouts (`> [!type] Title`) in presented markdown render as
   boxes: `╭─ <icon> <title> ───╮` over the body, closed below, the border

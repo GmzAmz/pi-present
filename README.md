@@ -52,6 +52,8 @@ itself. With that extension installed and the vault open in Obsidian:
   linked.
 - Dataview inline fields (`[key:: value]`, `(key:: value)`) show as in reading
   view, dates in the vault's Dataview date formats.
+- `#tags` (in the text, the `tags` property and base tag columns) show as tag
+  pills that open Obsidian's search for the tag.
 
 Without it, or outside a vault, wikilinks and query blocks stay as written and
 a `.base` file shows its YAML.

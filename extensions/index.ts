@@ -351,9 +351,22 @@ function frontmatterToTable(text: string, wiki: WikiContext | undefined): string
 	if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) return text;
 	const entries = Object.entries(frontmatter);
 	if (entries.length === 0) return body;
-	const rows = entries.map(([key, value]) => [key, frontmatterText(value)]);
-	const table = markdownTable(["Key", "Value"], rows, (cell) => linkifyWikilinks(cell, wiki, tableCell));
+	const linked = (text: string) => linkifyWikilinks(text, wiki, tableCell);
+	// In a vault, the tags property shows as #tags, which render as tag pills like in the note.
+	const rows = entries.map(([key, value]) => [linked(key), wiki && /^tags?$/i.test(key) ? frontmatterTags(value) : linked(frontmatterText(value))]);
+	const table = markdownTable(["Key", "Value"], rows, (cell) => cell);
 	return `${table}\n\n${body}`;
+}
+
+/** A tags property (list, or a comma/space separated string) as space-separated #tags. */
+function frontmatterTags(value: unknown): string {
+	const items = Array.isArray(value) ? value : String(value ?? "").split(/[,\s]+/);
+	return items
+		.map((item) => String(item ?? "").trim().replace(/^#/, ""))
+		.filter(Boolean)
+		// Anything that couldn't be a tag shows as plain text.
+		.map((tag) => (/^[\p{L}\p{N}_/-]+$/u.test(tag) ? `#${tag}` : tableCell(tag)))
+		.join(" ");
 }
 
 /** Code (fenced or inline, left untouched) or an Obsidian [[link]] / ![[embed]] (group 2: inner text). */
@@ -415,8 +428,9 @@ function prettifyInlineFields(text: string, wiki: WikiContext | undefined, theme
 		if (key === undefined) return match;
 		const raw = (bracketValue ?? parenValue ?? "").trim();
 		const date = wiki.fieldDates?.[raw];
-		const value = fieldPill(date === undefined ? raw : tableCell(date), FIELD_VALUE_SHADE, theme);
-		return bracketKey === undefined ? value : fieldPill(tableCell(key.trim()), FIELD_KEY_SHADE, theme) + value;
+		// Keys and formatted dates stay on one line; other values may wrap.
+		const value = fieldPill(date === undefined ? raw : unbreakable(tableCell(date)), FIELD_VALUE_SHADE, theme);
+		return bracketKey === undefined ? value : fieldPill(unbreakable(tableCell(key.trim())), FIELD_KEY_SHADE, theme) + value;
 	});
 }
 
@@ -429,20 +443,75 @@ const FIELD_KEY_SHADE = 0.06;
 const FIELD_VALUE_SHADE = 0.14;
 
 /**
+ * Pill padding is a no-break space: a wrap at an ordinary space would leave the
+ * pill's background at the end of one line and its text on the next.
+ */
+const NBSP = String.fromCharCode(0xa0);
+
+function unbreakable(text: string): string {
+	return text.replace(/ /g, NBSP);
+}
+
+/** Markdown with Obsidian syntax made renderable: inline fields, then [[links]], then #tags. */
+function markdownWithObsidian(text: string, wiki: WikiContext | undefined, theme: RenderTheme): string {
+	return renderTags(linkifyWikilinks(prettifyInlineFields(text, wiki, theme), wiki), wiki, theme);
+}
+
+/**
  * Text padded on a shade of the present box's background. The box background
  * is set again after it, since the shade replaces it for the rest of the line.
  * Themes whose background isn't 24-bit color get pi's selection background.
  */
 function fieldPill(text: string, shade: number, theme: RenderTheme): string {
-	const boxBg = theme.bg(THEME_BG_TOKEN, "").replace(/\x1b\[49m$/, "");
-	const rgb = /\x1b\[48;2;(\d+);(\d+);(\d+)m/.exec(boxBg)?.slice(1).map(Number);
+	const box = boxBackground(theme);
 	let bg: string;
-	if (rgb) {
-		const dark = 0.299 * rgb[0]! + 0.587 * rgb[1]! + 0.114 * rgb[2]! < 128;
-		const shaded = rgb.map((c) => Math.round(c + ((dark ? 255 : 0) - c) * shade));
-		bg = `\x1b[48;2;${shaded.join(";")}m`;
+	if (box.rgb) {
+		const dark = 0.299 * box.rgb[0]! + 0.587 * box.rgb[1]! + 0.114 * box.rgb[2]! < 128;
+		bg = `\x1b[48;2;${mixRgb(box.rgb, dark ? [255, 255, 255] : [0, 0, 0], shade).join(";")}m`;
 	} else bg = theme.bg("selectedBg", "").replace(/\x1b\[49m$/, "");
-	return `${bg} ${text} ${boxBg}`;
+	return `${bg}${NBSP}${text}${NBSP}${box.open}`;
+}
+
+/** The present box's background as an SGR opener, plus its RGB when the theme uses 24-bit color. */
+function boxBackground(theme: RenderTheme): { open: string; rgb?: number[] } {
+	const open = theme.bg(THEME_BG_TOKEN, "").replace(/\x1b\[49m$/, "");
+	return { open, rgb: /\x1b\[48;2;(\d+);(\d+);(\d+)m/.exec(open)?.slice(1).map(Number) };
+}
+
+function mixRgb(from: number[], to: number[], amount: number): number[] {
+	return from.map((c, i) => Math.round(c + (to[i]! - c) * amount));
+}
+
+/** How much of the accent color tints a tag's background, like Obsidian's faint accent pill. */
+const TAG_TINT = 0.2;
+
+/** Code (left alone), or an Obsidian #tag after a line start, space or "(" (group 1: lead, 2: name). */
+const CODE_OR_TAG_RE = /```[\s\S]*?(?:```|$)|`[^`\n]+`|(^|[\s(])#([\p{L}\p{N}_/-]+)/gmu;
+
+/** Obsidian #tags in markdown as tag pills; only for notes in a vault. */
+function renderTags(text: string, wiki: WikiContext | undefined, theme: RenderTheme): string {
+	if (!wiki) return text;
+	return text.replace(CODE_OR_TAG_RE, (match: string, lead?: string, name?: string) =>
+		// A tag needs a non-digit ("#123" isn't one).
+		name === undefined || /^\p{N}+$/u.test(name) ? match : `${lead}${tagPill(`#${name}`, wiki.vault, theme)}`
+	);
+}
+
+/**
+ * A #tag as Obsidian draws it by default: accent-colored text on a faint
+ * accent tint, padded. In terminals with hyperlinks it opens Obsidian's search
+ * for the tag. The link is raw OSC 8 ended by BEL, so no backslash reaches the
+ * markdown parser, and the URI's markdown-significant characters are encoded.
+ */
+function tagPill(tag: string, vault: string, theme: RenderTheme): string {
+	const box = boxBackground(theme);
+	const accent = theme.fg("accent", "").replace(/\x1b\[(?:22;)?39m$/, "");
+	const accentRgb = /\x1b\[38;2;(\d+);(\d+);(\d+)m/.exec(accent)?.slice(1).map(Number);
+	const bg = box.rgb && accentRgb ? `\x1b[48;2;${mixRgb(box.rgb, accentRgb, TAG_TINT).join(";")}m` : "";
+	const pill = `${bg}${accent}${NBSP}${tableCell(tag)}${NBSP}\x1b[39m${box.open}`;
+	if (!getCapabilities()?.hyperlinks) return pill;
+	const query = encodeURIComponent(`tag:${tag}`).replace(/[!'()*~_]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+	return `\x1b]8;;obsidian://search?vault=${encodeURIComponent(vault)}&query=${query}\x07${pill}\x1b]8;;\x07`;
 }
 
 /**
@@ -636,7 +705,7 @@ function queryComponent(
 			: wiki?.blocks?.find((b) => b.lang === block.lang && b.source === block.source);
 	if (!result || !wiki) return undefined;
 	if (result.error) return new Text(theme.fg("error", `⚠ ${block.lang === BASE_EMBED_LANG ? "base" : block.lang} query failed: ${result.error}`), 0, 0);
-	if (result.views) return baseComponent(result.views, wiki.vault, mdTheme);
+	if (result.views) return baseComponent(result.views, wiki.vault, theme, mdTheme);
 	if (!result.markdown?.trim()) return new Text(theme.fg("muted", "No results"), 0, 0);
 	return composeMarkdown(result.markdown, baseDir, wiki, theme);
 }
@@ -670,7 +739,7 @@ function composeMarkdown(text: string, baseDir: string | undefined, wiki: WikiCo
 			components.push(
 				segment.kind === "image"
 					? imageComponent({ base64: segment.base64, mime: segment.mime, filename: segment.filename }, theme)
-					: new Markdown(linkifyWikilinks(prettifyInlineFields(segment.text.replace(/^(?:[ \t]*\r?\n)+/, ""), wiki, theme), wiki), 0, 0, mdTheme)
+					: new Markdown(markdownWithObsidian(segment.text.replace(/^(?:[ \t]*\r?\n)+/, ""), wiki, theme), 0, 0, mdTheme)
 			);
 		}
 	}
@@ -790,12 +859,21 @@ function baseValue(value: unknown, vault: string): { text: string; md: string } 
 	return { text, md: tableCell(text) };
 }
 
+/** A tags value (list or single) as tag pills; `text` matches their width, padding included. */
+function baseTags(value: unknown, vault: string, theme: RenderTheme): { text: string; md: string } {
+	const tags = (Array.isArray(value) ? value : value == null ? [] : [value])
+		.map((tag) => String(tag).trim())
+		.filter(Boolean)
+		.map((tag) => `#${tag.replace(/^#/, "")}`);
+	return { text: tags.map((tag) => ` ${tag} `).join(" "), md: tags.map((tag) => tagPill(tag, vault, theme)).join(" ") };
+}
+
 /**
  * An Obsidian base: one table per view, the file-name column linked to each
  * note. When a view's table is too wide, its rows show one per line with the
  * non-empty values, which reads better than squeezed columns.
  */
-function baseComponent(views: BaseView[], vault: string, mdTheme: ReturnType<typeof getMarkdownTheme>): Component {
+function baseComponent(views: BaseView[], vault: string, theme: RenderTheme, mdTheme: ReturnType<typeof getMarkdownTheme>): Component {
 	const parts: Component[] = [];
 	for (const [index, view] of views.entries()) {
 		if (index > 0) parts.push(new Spacer(1));
@@ -804,7 +882,10 @@ function baseComponent(views: BaseView[], vault: string, mdTheme: ReturnType<typ
 		const header = view.columns.map((column) => column.name);
 		const records = view.rows.map((row) =>
 			view.columns.map((column) => {
-				const cell = baseValue(row.values[column.id], vault);
+				const value = row.values[column.id];
+				// Tags show as tag pills, as in notes.
+				if (/^(?:note|file)\.tags?$/.test(column.id)) return baseTags(value, vault, theme);
+				const cell = baseValue(value, vault);
 				// The note's name links to the note.
 				return column.id === "file.name" && cell.text ? { ...cell, md: `[${tableCell(cell.text)}](<${obsidianUri({ vault }, row.path)}>)` } : cell;
 			})
@@ -860,7 +941,7 @@ const CONTENT_BUILDERS: Record<
 		// A base without query results (no Obsidian extension, not in a vault) shows its YAML
 		// definition; one whose query failed shows the error above it.
 		if (/\.base$/i.test(data.label)) {
-			if (data.base?.views) return baseComponent(data.base.views, data.base.vault, mdTheme);
+			if (data.base?.views) return baseComponent(data.base.views, data.base.vault, theme, mdTheme);
 			const yaml = codeComponent(data.text, "yaml", mdTheme);
 			if (!data.base?.error) return yaml;
 			return new VStack([new Text(theme.fg("error", `⚠ base query failed: ${data.base.error}`), 0, 0), new Spacer(1), yaml]);
