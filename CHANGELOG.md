@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- present takes `content` (text) or `image` (an image block or base64 `data:`
+  URL) instead of `uri`, so codemode scripts can show the user what they
+  assembled without writing a file. Content renders as markdown, or by the
+  extension of `name` (`.csv` as a table, `.json` highlighted); `name` is an
+  unlinked heading, and `baseDir` resolves relative image citations. Passing
+  more than one source, or none, fails the call.
 - Presented markdown with a leading YAML frontmatter block renders the
   frontmatter as a Key | Value table above the body. Lists of scalars are
   joined with commas, nested values shown as inline JSON. Frontmatter that

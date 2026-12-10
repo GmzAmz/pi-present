@@ -19,7 +19,8 @@ Two surfaces, one purpose:
    the graphics protocol (converted to PNG on Kitty terminals), text/code as
    syntax-highlighted lines, markdown as rendered markdown. Custom entries
    are excluded from the model context, so the pulled content never enters
-   the conversation.
+   the conversation. It can also take the content itself instead of a file
+   or URL (see [Present without a file](#present-without-a-file)).
 2. **Citations inside presented markdown** — `![alt](path)` in a presented
    file (e.g. a README) is expanded into a real `Image` component, so the
    terminal draws it and reserves its height natively. Relative paths
@@ -81,8 +82,42 @@ pi install ./pi-present
   terminal can draw (Kitty, Ghostty, WezTerm, Warp, iTerm2…) to see them
   inline.
 
+## Present without a file
+
+Pass `content` (text) or `image` instead of `uri` to show something that
+isn't in a file. This is mostly for codemode scripts: a script can show the
+user what it assembled from other tools' results without writing a temp file
+and without returning it to the model.
+
+```js
+// a table built from another tool's output
+const { output } = await tools.bash({ command: "git log -20 --format='%h%x09%an%x09%s'" });
+await tools.present({ content: "commit\tauthor\tsubject\n" + output, name: "Recent commits.tsv" });
+
+// an image from an image model, shown to the user but not the model
+const result = await models.generateImages(painter, { input: [{ type: "text", text: "a fox" }] });
+await tools.present({ image: result.output.find((b) => b.type === "image"), name: "fox.png" });
+```
+
+- `content` renders as markdown, unless `name` has another extension:
+  `name: "goals.csv"` shows a table, `name: "out.json"` highlighted JSON.
+  Frontmatter, callouts and image citations work as in files; relative
+  `![](path)` citations resolve against `baseDir` (default: the working
+  directory).
+- `image` is an image block `{ data, mimeType }` (what `models.generateImages()`,
+  `tools.read()` on an image and MCP tools return) or a base64 `data:` URL. The
+  type is sniffed from the bytes.
+- `name` is the heading (not linked); without one there is no heading.
+- Pass exactly one of `uri`, `content` and `image`; anything else, or an image
+  that isn't PNG, JPEG, GIF, WebP or BMP, makes the call fail.
+- When it can't be rendered (text over 200 KB, a terminal without graphics)
+  there is no URI to fall back to, so only the tool result says so.
+
 ## Limits
 
+- Content passed inline gets no Obsidian render context: `[[links]]` and
+  query blocks in it stay as written, since the render context is computed
+  for a file in a vault.
 - The inline-citation transformer is synchronous, so it only renders local
   files (no URL fetching) and, on Kitty terminals, PNG only.
 - Text over 200 KB falls back to the URI instead of flooding the transcript.

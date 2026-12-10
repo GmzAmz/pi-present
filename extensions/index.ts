@@ -77,15 +77,32 @@ interface CitationImage {
 	mime: string;
 }
 
+/** An image block as codemode passes them around (models.generateImages(), tools.read(), MCP tools). */
+interface ImageBlock {
+	data: string;
+	mimeType?: string;
+}
+
 interface PresentToolParams {
 	/** Local file path or http(s) URL. */
-	uri: string;
+	uri?: string;
+	/** Text to render as given, with no file behind it. */
+	content?: string;
+	/** Image to render as given: a base64 data: URL or an image block. */
+	image?: string | ImageBlock;
+	/** Heading for content/image; its extension picks how content renders. */
+	name?: string;
+	/** Directory relative image citations in content resolve against. */
+	baseDir?: string;
 	title?: string;
 }
 
 interface PresentEntryData {
 	kind: "image" | "text" | "fallback";
+	/** File path or URL; for inline content the name given, possibly empty. */
 	label: string;
+	/** Passed as content or image, not pulled from a file or URL: the label links nowhere. */
+	inline?: boolean;
 	title?: string;
 	base64?: string;
 	mime?: string;
@@ -148,8 +165,10 @@ interface WikiContext {
 interface PresentContext {
 	pi: ExtensionAPI;
 	params: PresentToolParams;
-	/** Resolved absolute path or URL of the presented reference. */
+	/** Resolved absolute path or URL of the presented reference; for inline content its name. */
 	ref: string;
+	/** Content or image passed in the call: there is no file or URL to link or fall back to. */
+	inline?: boolean;
 }
 
 type CitationSegment = { kind: "markdown"; text: string } | { kind: "image"; base64: string; mime: string; filename: string };
@@ -188,8 +207,9 @@ function displayName(ref: string): string {
 }
 
 /** Filename heading, OSC 8-linked to the file so supporting terminals can open it. */
-function headingComponent(ref: string, theme: RenderTheme): Component {
-	return new Text(theme.bold(theme.fg(THEME_HEADING_TOKEN, osc8(uriFor(ref), displayName(ref)))), 0, 0);
+function headingComponent(ref: string, theme: RenderTheme, inline = false): Component {
+	const label = inline ? ref : osc8(uriFor(ref), displayName(ref));
+	return new Text(theme.bold(theme.fg(THEME_HEADING_TOKEN, label)), 0, 0);
 }
 
 function errText(error: unknown): string {
@@ -928,15 +948,16 @@ const CONTENT_BUILDERS: Record<
 
 	image: (data, theme) => {
 		if (!data.base64 || !data.mime) return undefined;
-		return imageComponent({ base64: data.base64, mime: data.mime, filename: data.label }, theme);
+		return imageComponent({ base64: data.base64, mime: data.mime, filename: data.label || "image" }, theme);
 	},
 
 	text: (data, theme) => {
 		if (data.text === undefined) return undefined;
 		const mdTheme = getMarkdownTheme();
 		// Markdown files render as markdown; everything else as plain/highlighted
-		// lines, so logs and .txt never get markdown treatment.
-		if (/\.mdx?$/i.test(data.label)) return composeMarkdown(expandEmbeds(frontmatterToTable(data.text, data.wiki), data.wiki), data.baseDir, data.wiki, theme);
+		// lines, so logs and .txt never get markdown treatment. Inline content
+		// without an extension in its name is markdown.
+		if (/\.mdx?$/i.test(data.label) || (data.inline && !/\.[^./\\]+$/.test(data.label))) return composeMarkdown(expandEmbeds(frontmatterToTable(data.text, data.wiki), data.wiki), data.baseDir, data.wiki, theme);
 		if (/\.(csv|tsv)$/i.test(data.label)) return delimitedComponent(data.text, data.label, mdTheme);
 		// A base without query results (no Obsidian extension, not in a vault) shows its YAML
 		// definition; one whose query failed shows the error above it.
@@ -951,7 +972,23 @@ const CONTENT_BUILDERS: Record<
 };
 
 const PresentParams = Type.Object({
-	uri: Type.String({ description: "Local file path or http(s) URL to pull and render (image, code, or text)" }),
+	uri: Type.Optional(Type.String({ description: "Local file path or http(s) URL to pull and render (image, code, or text)" })),
+	content: Type.Optional(
+		Type.String({ description: "Text to render instead of a uri, with no file needed: markdown unless name has another extension" })
+	),
+	image: Type.Optional(
+		Type.Union(
+			[
+				Type.String({ description: "base64 data: URL" }),
+				Type.Object({ data: Type.String({ description: "base64" }), mimeType: Type.Optional(Type.String()) })
+			],
+			{ description: "Image to render instead of a uri: an image block {data, mimeType} as models.generateImages() or tools.read() return, or a data: URL" }
+		)
+	),
+	name: Type.Optional(
+		Type.String({ description: "Heading for content or image. Its extension picks how content renders: .csv/.tsv as a table, .json/.ts/... highlighted, .md or none as markdown" })
+	),
+	baseDir: Type.Optional(Type.String({ description: "Directory relative ![](image) paths in content resolve against (default: working directory)" })),
 	title: Type.Optional(Type.String({ description: "Alt text shown when the content can't be rendered inline" }))
 });
 
@@ -983,7 +1020,15 @@ function toolResult(text: string, details: object = {}): { content: Array<{ type
 
 /** <img>-style fallback: alt-text entry in the transcript plus a clickable URI. */
 function presentFallback(toolCtx: PresentContext, reason: string) {
-	const { pi, params, ref } = toolCtx;
+	const { pi, params, ref, inline } = toolCtx;
+	// Inline content has no file or URL to link to.
+	if (inline) {
+		return toolResult(`Not rendered (${reason}). The content was not added to the conversation context.`, {
+			label: ref,
+			kind: "not-rendered",
+			reason
+		});
+	}
 	pi.appendEntry<PresentEntryData>(ENTRY_TYPE, { kind: "fallback", label: ref, title: params.title });
 	return toolResult(
 		`Not rendered inline (${reason}). Open it here: ${osc8(uriFor(ref), ref)}  The content was not added to the conversation context.`,
@@ -992,7 +1037,7 @@ function presentFallback(toolCtx: PresentContext, reason: string) {
 }
 
 async function presentImage(toolCtx: PresentContext, buf: Buffer, mime: string) {
-	const { pi, params, ref } = toolCtx;
+	const { pi, params, ref, inline } = toolCtx;
 	const caps = getCapabilities();
 	if (!caps?.images) return presentFallback(toolCtx, "terminal has no graphics protocol");
 	let base64 = buf.toString("base64");
@@ -1004,9 +1049,9 @@ async function presentImage(toolCtx: PresentContext, buf: Buffer, mime: string) 
 		renderMime = converted.mimeType;
 		base64 = converted.data;
 	}
-	pi.appendEntry<PresentEntryData>(ENTRY_TYPE, { kind: "image", label: ref, title: params.title, base64, mime: renderMime });
+	pi.appendEntry<PresentEntryData>(ENTRY_TYPE, { kind: "image", label: ref, inline, title: params.title, base64, mime: renderMime });
 	return toolResult(
-		`Rendered image ${ref} (${buf.length} bytes, ${mime}) inline in the transcript. Content was not added to the conversation context.`,
+		`Rendered image ${ref || "(unnamed)"} (${buf.length} bytes, ${mime}) inline in the transcript. Content was not added to the conversation context.`,
 		{ label: ref, kind: "image", mime }
 	);
 }
@@ -1073,6 +1118,47 @@ async function presentText(toolCtx: PresentContext, buf: Buffer) {
 	);
 }
 
+/** Decode an image param (data: URL or image block) to bytes, or return the error text. */
+function decodeImage(image: string | ImageBlock): Buffer | { error: string } {
+	let data: string;
+	if (typeof image === "string") {
+		const match = /^data:[^;,]*;base64,(.*)$/s.exec(image);
+		if (!match) return { error: "image must be a base64 data: URL or an image block {data, mimeType}" };
+		data = match[1]!;
+	} else {
+		if (typeof image?.data !== "string") return { error: "image block has no base64 data" };
+		data = image.data;
+	}
+	return Buffer.from(data, "base64");
+}
+
+/**
+ * Present content or an image passed in the call: no file or URL is read, so a
+ * codemode script can show the user what it assembled without writing a file
+ * or returning it to the model. The mime type is sniffed from the bytes.
+ */
+async function presentInline(pi: ExtensionAPI, params: PresentToolParams, cwd: string) {
+	const ref = params.name?.trim() ?? "";
+	const toolCtx: PresentContext = { pi, params, ref, inline: true };
+	if (params.image !== undefined) {
+		const buf = decodeImage(params.image);
+		if ("error" in buf) throw new Error(buf.error);
+		if (buf.length > MAX_PULL_BYTES) return presentFallback(toolCtx, `image too large (${buf.length} bytes)`);
+		const mime = sniffMime(buf);
+		if (!mime) throw new Error("image is not a PNG, JPEG, GIF, WebP or BMP image");
+		return presentImage(toolCtx, buf, mime);
+	}
+	const text = params.content!;
+	const bytes = Buffer.byteLength(text, "utf8");
+	if (bytes > MAX_TEXT_BYTES) return presentFallback(toolCtx, `text too large (${bytes} bytes)`);
+	const baseDir = resolve(cwd, expandUserPath(params.baseDir ?? "."));
+	pi.appendEntry<PresentEntryData>(ENTRY_TYPE, { kind: "text", label: ref, inline: true, title: params.title, text, baseDir });
+	return toolResult(
+		`Rendered ${ref || "content"} (${bytes} bytes) inline in the transcript. Content was not added to the conversation context.`,
+		{ label: ref, kind: "text" }
+	);
+}
+
 export default function present(pi: ExtensionAPI) {
 	pi.registerEntryRenderer<PresentEntryData>(ENTRY_TYPE, (entry, _options, theme) => {
 		const data = entry.data;
@@ -1082,9 +1168,10 @@ export default function present(pi: ExtensionAPI) {
 		// NOTE: iterm2 inline images carry a cursor-up prefix; a padded Box
 		// would shift them by the pad width. Unverified on iterm2.
 		const box = new Box(1, 1, (text) => theme.bg(THEME_BG_TOKEN, text));
-		// The fallback alt text is already the link; everything else gets a heading.
-		if (data.kind !== "fallback") {
-			box.addChild(headingComponent(data.label, theme));
+		// The fallback alt text is already the link; everything else gets a heading,
+		// except inline content passed without a name.
+		if (data.kind !== "fallback" && (data.label || !data.inline)) {
+			box.addChild(headingComponent(data.label, theme, data.inline));
 			box.addChild(new Spacer(1));
 		}
 		box.addChild(content);
@@ -1095,11 +1182,16 @@ export default function present(pi: ExtensionAPI) {
 		name: "present",
 		label: "Present",
 		description:
-			"Show the user a file or URL — use this whenever the user asks to see, show, view, or read any file (image, code, text, markdown, README, logs, configs) or URL. Pulls the content, sniffs its type, and renders it inline in the transcript flowing with the messages: images via the terminal graphics protocol, text/code as syntax-highlighted lines, markdown as rendered markdown. The content never enters the conversation context — the model only sees a short text summary. When rendering isn't possible (terminal without graphics support, pull failed, text too large), falls back to a clickable URI.",
+			"Show the user a file or URL — use this whenever the user asks to see, show, view, or read any file (image, code, text, markdown, README, logs, configs) or URL. Pulls the content, sniffs its type, and renders it inline in the transcript flowing with the messages: images via the terminal graphics protocol, text/code as syntax-highlighted lines, markdown as rendered markdown. The content never enters the conversation context — the model only sees a short text summary. When rendering isn't possible (terminal without graphics support, pull failed, text too large), falls back to a clickable URI. " +
+			"Instead of uri, pass content (text) or image (an image block) to show something with no file behind it — in codemode, e.g. tools.present({ content: report, name: 'Summary' }) for markdown built from other tools' results, or tools.present({ image: block }) for an image from models.generateImages(), so the user sees it without the script writing a file or returning it to the model.",
 		parameters: PresentParams,
 
 		async execute(_toolCallId, params: PresentToolParams, _signal, _onUpdate, ctx) {
 			if (ctx.mode !== "tui") return toolResult("present is only available in TUI mode.");
+
+			const sources = [params.uri, params.content, params.image].filter((s) => s !== undefined).length;
+			if (sources !== 1) throw new Error("Pass exactly one of uri, content or image.");
+			if (params.uri === undefined) return presentInline(pi, params, ctx.cwd);
 
 			const pulled = await pull(params.uri, ctx.cwd);
 			if ("error" in pulled) return presentFallback({ pi, params, ref: params.uri }, pulled.error);
