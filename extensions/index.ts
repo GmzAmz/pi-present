@@ -180,6 +180,18 @@ interface RenderTheme {
 	bold(text: string): string;
 }
 
+/**
+ * pi's markdown theme, plus obsidian:// links: pi's default resolver only
+ * opens http(s), mailto and file URLs, so without this a wikilink's target
+ * would be printed after its label instead of being clickable.
+ */
+function markdownTheme(): ReturnType<typeof getMarkdownTheme> {
+	return {
+		...getMarkdownTheme(),
+		resolveLink: (href: string) => (/^(?:https?|mailto|file|obsidian):/i.test(href) ? href : undefined)
+	};
+}
+
 function sniffMime(buf: Buffer): string | undefined {
 	return SNIFFERS.find((s) => s.test(buf))?.mime;
 }
@@ -732,7 +744,7 @@ function queryComponent(
 
 /** Compose markdown segments and image components; unresolvable citations stay literal. */
 function composeMarkdown(text: string, baseDir: string | undefined, wiki: WikiContext | undefined, theme: RenderTheme): Component {
-	const mdTheme = getMarkdownTheme();
+	const mdTheme = markdownTheme();
 	const components: Component[] = [];
 	// A blank line separates a callout box or query result from whatever comes before or after it.
 	let afterCallout = false;
@@ -953,7 +965,7 @@ const CONTENT_BUILDERS: Record<
 
 	text: (data, theme) => {
 		if (data.text === undefined) return undefined;
-		const mdTheme = getMarkdownTheme();
+		const mdTheme = markdownTheme();
 		// Markdown files render as markdown; everything else as plain/highlighted
 		// lines, so logs and .txt never get markdown treatment. Inline content
 		// without an extension in its name is markdown.

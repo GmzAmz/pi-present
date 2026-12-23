@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Obsidian wikilinks and base file-name cells render as clickable links
+  without the `obsidian://` URL printed after the label: presented
+  markdown's theme now resolves `obsidian:` URIs too, as pi does for
+  http/file links.
 - present takes `content` (text) or `image` (an image block or base64 `data:`
   URL) instead of `uri`, so codemode scripts can show the user what they
   assembled without writing a file. Content renders as markdown, or by the
